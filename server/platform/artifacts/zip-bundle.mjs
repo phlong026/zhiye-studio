@@ -6,7 +6,12 @@ function dosDateTime(date){const d=new Date(date);return {time:(d.getHours()<<11
 
 export function createZip(files){
   const local=[];const central=[];let offset=0;
-  for(const file of files){const data=fs.readFileSync(file.path);const name=Buffer.from(file.name.replace(/\\/g,'/'),'utf8');const crc=crc32(data);const stamp=dosDateTime(fs.statSync(file.path).mtime);
+  for(const file of files){
+    const inMemory=Buffer.isBuffer(file.data) && file.path===undefined;
+    const data=inMemory ? file.data : fs.readFileSync(file.path);
+    const name=Buffer.from(file.name.replace(/\\/g,'/'),'utf8');
+    const crc=crc32(data);
+    const stamp=dosDateTime(inMemory ? Date.now() : fs.statSync(file.path).mtime);
     const header=Buffer.alloc(30);header.writeUInt32LE(0x04034b50,0);header.writeUInt16LE(20,4);header.writeUInt16LE(0x800,6);header.writeUInt16LE(0,8);header.writeUInt16LE(stamp.time,10);header.writeUInt16LE(stamp.date,12);header.writeUInt32LE(crc,14);header.writeUInt32LE(data.length,18);header.writeUInt32LE(data.length,22);header.writeUInt16LE(name.length,26);
     local.push(header,name,data);
     const entry=Buffer.alloc(46);entry.writeUInt32LE(0x02014b50,0);entry.writeUInt16LE(20,4);entry.writeUInt16LE(20,6);entry.writeUInt16LE(0x800,8);entry.writeUInt16LE(0,10);entry.writeUInt16LE(stamp.time,12);entry.writeUInt16LE(stamp.date,14);entry.writeUInt32LE(crc,16);entry.writeUInt32LE(data.length,20);entry.writeUInt32LE(data.length,24);entry.writeUInt16LE(name.length,28);entry.writeUInt32LE(offset,42);central.push(entry,name);offset+=header.length+name.length+data.length;

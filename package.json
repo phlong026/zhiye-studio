@@ -7,6 +7,8 @@
     "type": "module",
     "description": "本地优先的公众号热点、成稿与排版工作台",
     "scripts": {
+        "studio": "node --disable-warning=ExperimentalWarning creator/server.mjs",
+        "test:studio": "node --disable-warning=ExperimentalWarning --test creator/tests/*.test.mjs test/feed.test.mjs test/declarative-web-page.test.mjs test/social-collector-plugins.test.mjs test/backup-archive.test.mjs",
         "start": "node scripts/runtime/start-server.mjs",
         "desktop": "electron .",
         "desktop:dev": "npm run build && electron .",

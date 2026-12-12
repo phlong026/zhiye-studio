@@ -1,3 +1,5 @@
+> **本地分支 · [知页内容工作台](creator/README.md)**　macOS 双击 [启动知页.command](启动知页.command)，或使用 Node.js 24.2+ 执行 `npm run studio`。下文保留见字上游的说明，两套工作台使用独立的入口和数据库。
+
 <p align="center">
   <img src="./docs/readme-banner.svg" alt="见字编辑工作台：从信息采集、编辑判断到文章交付" width="100%">
 </p>

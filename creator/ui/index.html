@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>知页 · 内容工作台</title>
+    <meta name="theme-color" content="#f4f7f5" />
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.mjs"></script>
+  </head>
+  <body>
+    <aside id="side" aria-label="主导航"></aside>
+    <button id="shade" data-action="close-menu" aria-label="收起导航"></button>
+    <main>
+      <header id="top"></header>
+      <div id="page"><div class="empty">正在读取本地内容…</div></div>
+    </main>
+    <dialog id="modal"></dialog>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+  </body>
+</html>
