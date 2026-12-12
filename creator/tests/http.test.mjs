@@ -75,7 +75,7 @@ test('整组导出检查 3–9 张图卡的 PNG 文件头和尺寸，固定文�
   assert.equal(entries.get('note.txt').toString(), '春季/读物\n\n更新的正文\n');
 });
 
-test('选题与写作共用模型任务名额，此时仍能建提纲和导入外部草稿', { timeout: 3000 }, async (t) => {
+test('兼容接口允许选题与写作同时执行，仍能建提纲和导入外部草稿', { timeout: 3000 }, async (t) => {
   const started = Promise.withResolvers();
   const gate = Promise.withResolvers();
   const { url, post } = await start(t, {
@@ -94,13 +94,14 @@ test('选题与写作共用模型任务名额，此时仍能建提纲和导入�
   const request = { itemIds: [items[0].id], platform: 'x', skillIds: ['x'], title: '一条资讯', mode: 'ai' };
   const pending = post('ideas', { itemIds: request.itemIds });
   await started.promise;
-  assert.equal((await post('compose', request)).status, 400);
+  const generated = await post('compose', request);
+  assert.equal(generated.status, 200);
+  assert.equal((await generated.json()).body, '正文');
   assert.equal((await post('compose', { ...request, mode: 'outline' })).status, 200);
   const result = { title: '已有稿件', body: '补充材料', cards: [] };
   assert.equal((await post('compose', { ...request, mode: 'import', result })).status, 200);
   gate.resolve();
   assert.equal((await (await pending).json())[0].title, '如何使用');
-  assert.equal((await post('compose', request)).status, 200);
   const state = await (await fetch(url + '/api/state')).json();
   assert.equal(state.drafts.length, 3);
   assert.equal(state.topics.length, 0);

@@ -31,6 +31,7 @@ let state,
 let pendingSearch,
   timer,
   syncTimer,
+  jobTimer,
   sequence = 0,
   navigationId = 0,
   syncing = false,
@@ -51,6 +52,7 @@ async function request(path, body, signal) {
     body
       ? {
           method: 'POST',
+          keepalive: path === 'jobs',
           signal,
           headers: { 'Content-Type': 'application/json', 'X-ZhiyeStudio': '1' },
           body: JSON.stringify(body),
@@ -102,6 +104,7 @@ const editor = makeEditor({
   icons,
   state: () => state,
   render: go,
+  submitJob,
   reload,
   openDialog,
   closeDialog,
@@ -109,6 +112,10 @@ const editor = makeEditor({
 });
 function sidebar() {
   const counts = { feed: state.counts.unread, topics: state.topics.length, drafts: state.drafts.length };
+  for (const job of state.jobs) {
+    if (job.kind === 'draft') counts.drafts++;
+    else counts.topics += job.suggestions?.length || 1;
+  }
   $('#side').innerHTML =
     `<div class="brand"><span class="logo">${i('feather', 25)}</span><b>知页</b><span>内容工作台</span></div>
     ${btn('compose', '新建创作', 'plus', 'primary new')}
@@ -341,51 +348,81 @@ function settings() {
 function suggest() {
   const batch = (picked.size ? [...picked.values()] : data.items).filter((item) => item.type !== 'manual').slice(0, 12);
   if (!batch.length) return toast('请先选择至少一条订阅资讯，推荐会跳过手动录入的内容');
-  const abort = new AbortController();
   openDialog(
     '推荐选题',
-    `<p class="hint">从${picked.size ? '已选素材' : '当前列表'}中取 ${batch.length} 条订阅资讯，跳过手动录入的内容。仅将来源名、标题和前 400 字交给 Codex，推荐最多 3 个选题，消耗账号额度。</p>
-    <div class="refs">${batch.map((it) => `<div>${avatar(it)}<span class="truncate" title="${esc(it.title)}">${esc(it.title)}</span></div>`).join('')}</div>`,
-    async (_, form) => {
-      const button = form.querySelector('[type=submit]');
-      button.innerHTML = i('loader-2', 17) + ' 正在整理…';
-      button.classList.add('spinning');
-      form.querySelector('.dialog-error').textContent = '';
-      try {
-        const results = await request('ideas', { itemIds: batch.map((it) => it.id) }, abort.signal);
-        if (!modal.open || !form.isConnected) return;
-        openDialog(
-          '推荐选题',
-          `<p class="hint">选择一个角度，核对关联素材，编辑后再保存到选题库。</p>
-          ${results
-            .map(
-              (idea, index) => `<button class="idea" type="button" data-index="${index}">
-            <b>${esc(idea.title)}</b><p>${esc(idea.angle)}</p><span>${idea.itemIds.length} 条素材 · 编辑选题 ${i('arrow-up-right', 14)}</span></button>`
-            )
-            .join('')}`,
-          null,
-          null,
-          true
-        );
-        modal.querySelectorAll('.idea').forEach(
-          (el) =>
-            (el.onclick = () => {
-              const idea = results[Number(el.dataset.index)];
-              editor.topicForm(
-                idea.itemIds.map((id) => batch.find((item) => item.id === id)),
-                idea
-              );
-            })
-        );
-      } finally {
-        button.classList.remove('spinning');
-        button.textContent = '生成选题';
-      }
-    },
+    `<p class="hint">将${batch.length} 条订阅资讯的来源名、标题和前 400 字交给 Codex，最多推荐 3 个选题，消耗账号额度。已跳过手动录入的内容。</p>
+    <div class="refs">${batch.map((it) => `<div>${avatar(it)}<span class="truncate" title="${esc(it.title)}">${esc(it.title)}</span></div>`).join('')}</div>
+    <p class="hint">提交后可关闭页面。推荐结果会保存在「选题库」的待选区。</p>`,
+    (_, form) => submitJob({ kind: 'ideas', itemIds: batch.map((it) => it.id) }, form),
     '生成选题',
     true
   );
-  modal.addEventListener('close', () => abort.abort(), { once: true });
+}
+
+function watchJobs(delay = 2000) {
+  clearTimeout(jobTimer);
+  if (!document.hidden && state.jobs.some((job) => job.status === 'queued' || job.status === 'running')) {
+    jobTimer = setTimeout(checkJobs, delay);
+  }
+}
+
+async function checkJobs() {
+  const previous = state;
+  try {
+    const { jobs } = await request('jobs');
+    if (previous !== state) return;
+    if (JSON.stringify(jobs) === JSON.stringify(state.jobs)) {
+      watchJobs();
+      return;
+    }
+    const next = await request('state');
+    if (previous !== state) return;
+    applyState(next);
+    // 不抢焦点、不跳转，编辑区和已打开的表单始终保留。
+    if (modal.open || document.hidden) return;
+    const wasActive = (id) => previous.jobs.some((j) => j.id === id && ['queued', 'running'].includes(j.status));
+    const failed = next.jobs.find((j) => j.status === 'failed' && wasActive(j.id));
+    if (failed) toast('生成失败，可到' + (failed.kind === 'draft' ? '草稿箱' : '选题库') + '查看和重试');
+    else if (page !== 'drafts' && next.drafts.some((d) => wasActive(d.id))) toast('新稿已存入草稿箱');
+    else if (page !== 'topics' && next.jobs.some((j) => j.status === 'ready' && wasActive(j.id)))
+      toast('推荐已就绪，前往选题库挑选');
+  } catch (error) {
+    console.warn('后台任务状态暂时无法读取', error.name);
+    watchJobs(5000);
+  }
+}
+
+async function submitJob(input, form) {
+  form.dataset.requestId ||= crypto.randomUUID();
+  const job = await request('jobs', { ...input, requestId: form.dataset.requestId }, AbortSignal.timeout(12000));
+  if (form.isConnected && modal.open) closeDialog();
+  if (job.status === 'queued' || job.status === 'running') {
+    applyState({ ...state, jobs: [job, ...state.jobs.filter((j) => j.id !== job.id)] });
+  } else {
+    await reload();
+  }
+  toast(input.kind === 'draft' ? '已提交，成稿会自动存入草稿箱' : '已提交，推荐结果会保存在选题库');
+}
+
+async function changeJob(action, id, button) {
+  if (button.disabled) return;
+  const job = state.jobs.find((j) => j.id === id);
+  if (!job) return;
+  if (action === 'job-cancel' && job.status === 'ready' && !confirm('移除这组待选建议？已保存的选题会保留。')) return;
+  button.disabled = true;
+  try {
+    await request(action, { id });
+    await reload();
+    toast(
+      action === 'job-retry'
+        ? '已重新提交'
+        : job.status === 'ready' || job.status === 'failed'
+          ? '已移除'
+          : '已取消生成'
+    );
+  } finally {
+    button.disabled = false;
+  }
 }
 function manual() {
   openDialog(
@@ -422,9 +459,11 @@ function drawSources() {
     }</div></section>`;
 }
 
-function applyState(next) {
+function applyState(next, navigating = false) {
   state = next;
+  watchJobs();
   sidebar();
+  if (!navigating && (page === 'topics' || page === 'drafts')) editor.view(page, null, { header, empty });
   clearTimeout(syncTimer);
   if (state.syncing.length) syncTimer = setTimeout(checkSync, 1800);
 }
@@ -458,7 +497,7 @@ async function go(next, source = '', draft = null, focusId = '') {
   }
   page = next;
   editor.reset();
-  applyState(nextState);
+  applyState(nextState, true);
   $page.scrollTop = 0;
   if (next === 'feed') {
     showFeed();
@@ -504,6 +543,9 @@ async function act(button) {
   const item = itemById(id);
   const source = state.sources.find((s) => s.id === id);
   switch (action) {
+    case 'job-cancel':
+    case 'job-retry':
+      return changeJob(action, id, button);
     case 'menu':
       document.body.classList.add('menu-open');
       break;
@@ -622,8 +664,8 @@ document.addEventListener('input', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !modal.open) document.body.classList.remove('menu-open', 'detail-open');
 });
-modal.addEventListener('cancel', (e) => {
-  if (editor.busy()) e.preventDefault();
+document.addEventListener('visibilitychange', () => {
+  if (state && !document.hidden) checkJobs();
 });
 window.addEventListener('beforeunload', (event) => {
   if (editor.dirty()) {

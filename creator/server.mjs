@@ -53,16 +53,6 @@ function bundle({ images, title, body }) {
 }
 
 export function studioServer(studio) {
-  let generating = false;
-  async function withModel(action, input, signal) {
-    if (generating) throw new Error('还有一项创作任务在进行，请稍后重试');
-    generating = true;
-    try {
-      return await action(input, signal);
-    } finally {
-      generating = false;
-    }
-  }
   const actions = new Map(
     Object.entries({
       source: studio.addSource,
@@ -75,9 +65,12 @@ export function studioServer(studio) {
       save: studio.editDraft,
       refresh: (input) => studio.refresh(input.id),
       prompt: (input) => ({ prompt: studio.prompt(input) }),
-      ideas: (input, signal) => withModel(studio.ideas, input, signal),
-      compose: (input, signal) =>
-        input.mode === 'ai' ? withModel(studio.compose, input, signal) : studio.compose(input, signal),
+      jobs: studio.enqueue,
+      'job-cancel': studio.cancelJob,
+      'job-retry': studio.retryJob,
+      ideas: (input) => studio.waitForJob({ ...input, kind: 'ideas' }),
+      compose: (input) =>
+        input.mode === 'ai' ? studio.waitForJob({ ...input, kind: 'draft' }) : studio.compose(input),
     })
   );
   return createServer(async (req, res) => {
@@ -107,6 +100,7 @@ export function studioServer(studio) {
       if (req.method === 'GET') {
         if (path === '/api/health') return json(200, { app: 'zhiyestudio' });
         if (path === '/api/state') return json(200, studio.state());
+        if (path === '/api/jobs') return json(200, { jobs: studio.jobs() });
         if (path === '/api/feed') return json(200, studio.feed(Object.fromEntries(url.searchParams)));
         if (path === '/api/draft') return json(200, studio.draft(url.searchParams.get('id')));
         const file = path === '/' ? 'index.html' : path.slice(1);
@@ -129,12 +123,8 @@ export function studioServer(studio) {
         }
         const action = actions.get(path.slice(5));
         if (action) {
-          const controller = new AbortController();
-          res.on('close', () => {
-            if (!res.writableEnded) controller.abort();
-          });
           const body = await readInput(req);
-          return json(200, await action(body, controller.signal));
+          return json(path === '/api/jobs' ? 202 : 200, await action(body));
         }
       }
       json(404, { error: '找不到页面' });

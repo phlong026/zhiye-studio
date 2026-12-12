@@ -12,13 +12,13 @@ export function makeEditor({
   icons,
   state,
   render,
+  submitJob,
   reload,
   openDialog,
   closeDialog,
 }) {
   let current = null,
     dirty = false,
-    controller = null,
     selected = [],
     inputs = [],
     cardIndex = 0;
@@ -41,7 +41,14 @@ export function makeEditor({
       topic?.id ? '编辑选题' : '存为选题',
       ideaFields(items, topic),
       async (data) => {
-        await request('topic', { ...data, id: topic?.id, version: topic?.version, itemIds: items.map((it) => it.id) });
+        await request('topic', {
+          ...data,
+          id: topic?.id,
+          version: topic?.version,
+          itemIds: items.map((it) => it.id),
+          ideaJobId: topic?.ideaJobId,
+          ideaKey: topic?.ideaKey,
+        });
         closeDialog();
         await render('topics');
         toast('选题已保存');
@@ -51,22 +58,21 @@ export function makeEditor({
   }
 
   function compose(items, topic = null, platform = 'wechat', preferred = []) {
-    if (current && dirty && !confirm('当前修改尚未保存，继续会丢失修改。确认继续？')) return;
+    let submitting = false;
     inputs = items;
     openDialog(
       '新建创作',
       `${ideaFields(items, topic)}
       <fieldset><legend>目标平台</legend><div class="choices">${platformIds.map((id) => `<label class="option"><input type="radio" name="platform" value="${id}" ${id === platform ? 'checked' : ''}>${i(icons[id])}${platforms[id]}</label>`).join('')}</div></fieldset>
       <fieldset><legend>组合技能 <small>按勾选顺序交给模型</small></legend><div id="skill-choice"></div></fieldset>
-      <p class="hint">AI 生成会通过本机 Codex 处理所选素材，消耗账号额度。生成后只保存到草稿箱。</p>
+      <p class="hint">本机 Codex 将在后台生成，消耗账号额度。提交后可关闭页面，成稿会自动存入草稿箱。</p>
       <details class="handoff"><summary>用 DSH 或其他助手创作</summary>
         <p class="hint">复制含所选素材和技能的指令，交给你信任的助手。将返回的 JSON 粘贴到下方，导入时不会调用模型。</p>
         ${btn('copy-prompt', '复制指令', 'copy')}
         <textarea id="external" aria-label="外部助手成稿" rows="4" placeholder="粘贴包含 title、body、cards 的 JSON"></textarea>
         ${btn('import-result', '导入成稿', 'upload', 'primary')}
       </details>
-      <div class="dialog-buttons compose-buttons">${btn('outline', '本地提纲', 'file-text')}<button class="btn primary" type="submit">${i('sparkles', 17)}AI 生成</button></div>
-      <div id="working" hidden>${i('loader-2')} 正在生成，请保留此页面 ${btn('abort', '取消生成', '', 'bare')}</div>`,
+      <div class="dialog-buttons compose-buttons">${btn('outline', '本地提纲', 'file-text')}<button class="btn primary" type="submit">${i('sparkles', 17)}AI 生成</button></div>`,
       null,
       null,
       true
@@ -101,7 +107,7 @@ export function makeEditor({
       refreshSkills();
     };
     async function submit(mode) {
-      if (controller || !form.reportValidity()) return;
+      if (submitting || !form.reportValidity()) return;
       const req = {
         ...Object.fromEntries(new FormData(form)),
         itemIds: inputs.map((it) => it.id),
@@ -127,22 +133,26 @@ export function makeEditor({
             throw Error('未识别成稿，请粘贴助手返回的完整 JSON。');
           }
         }
-        controller = new AbortController();
-        const working = $('#working');
-        working.hidden = false;
-        form.querySelectorAll('button,input,textarea').forEach((el) => (el.disabled = el.dataset.action !== 'abort'));
-        const draft = await request('compose', req, controller.signal);
-        controller = null;
+        if (mode !== 'ai' && current && dirty && !confirm('修改尚未保存，切换到新稿会丢失当前修改。确认继续？')) return;
+        submitting = true;
+        form.querySelectorAll('button,input,textarea').forEach((el) => (el.disabled = true));
+        if (mode === 'ai') {
+          await submitJob({ ...req, kind: 'draft' }, form);
+          return;
+        }
+        const draft = await request('compose', req);
+        if (!form.isConnected || !form.closest('dialog').open) {
+          toast('草稿已存入草稿箱');
+          return;
+        }
         closeDialog();
         dirty = false;
         await render('editor', '', draft);
       } catch (err) {
-        if (!form.isConnected) toast('草稿已生成，请从草稿箱重新打开');
-        else error.textContent = err.name === 'AbortError' ? '已取消生成' : err.message;
+        if (!form.isConnected) toast('请从草稿箱查看最新状态');
+        else error.textContent = err.message;
       } finally {
-        controller = null;
-        const working = form.querySelector('#working');
-        working.hidden = true;
+        submitting = false;
         form.querySelectorAll('button,input,textarea').forEach((el) => (el.disabled = false));
       }
     }
@@ -275,16 +285,48 @@ export function makeEditor({
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 10000);
   }
+  function jobRow(job) {
+    const failed = job.status === 'failed';
+    const status = failed ? '生成失败' : job.status === 'running' ? '生成中' : '排队中';
+    return `<div class="record job">
+      ${job.kind === 'draft' ? pill(job.platform) : `<span class="pill">${i('sparkles', 16)}选题</span>`}
+      <div class="record-body"><b class="plain-title">${esc(job.title)}</b>
+      <small class="${failed ? 'danger' : 'job-status'}">${status} · ${stamp(job.createdAt)}</small>
+      ${failed ? `<p class="danger">${esc(job.error)}</p>` : ''}</div>
+      <div class="actions">${failed ? btn('job-retry', '重试', 'refresh', '', job.id) : ''}
+        ${btn('job-cancel', failed ? '移除' : '取消生成', '', 'bare', job.id)}</div>
+    </div>`;
+  }
+  function suggestions(job) {
+    return `<section class="recommendations">
+      <div class="recommendation-head"><b>${i('sparkles', 16)} AI 推荐 · 待选</b>
+        <small>${stamp(job.createdAt)}</small>${btn('job-cancel', '移除本组', '', 'bare', job.id)}</div>
+      <div class="idea-grid">${job.suggestions
+        .map(
+          (idea) => `<button class="idea" data-action="accept-idea" data-id="${job.id}" data-key="${idea.key}">
+        <b>${esc(idea.title)}</b><p>${esc(idea.angle)}</p>
+        <span>${idea.items.length} 条素材 · 编辑选题 ${i('arrow-up-right', 14)}</span>
+      </button>`
+        )
+        .join('')}</div>
+    </section>`;
+  }
   function view(page, draft, { header, empty }) {
-    const { skills, topics, drafts } = state();
+    const { skills, topics, drafts, jobs } = state();
+    const tasks = jobs.filter((job) => job.kind === (page === 'topics' ? 'ideas' : 'draft'));
+    const ready = tasks.filter((job) => job.status === 'ready');
+    const ongoing = tasks.filter((job) => job.status !== 'ready');
     if (page === 'editor') return editorPage(draft, header);
     const content = (count, body) =>
       ($('#page').innerHTML = `<section class="workspace"><div class="sub-title">${count}</div>${body}</section>`);
     if (page === 'topics') {
       header('选题库', btn('topic-new', '新建选题', 'plus', 'primary'));
       content(
-        '共 ' + topics.length + ' 个选题',
-        `<div class="rows">${
+        '已保存 ' +
+          topics.length +
+          ' 个选题' +
+          (ready.length ? ' · ' + ready.reduce((n, job) => n + job.suggestions.length, 0) + ' 个待选' : ''),
+        `${ready.map(suggestions).join('')}<div class="rows">${ongoing.map(jobRow).join('')}${
           topics
             .map(
               (
@@ -295,31 +337,35 @@ export function makeEditor({
         <div class="actions">${tool('edit-topic', '编辑选题', 'edit', t.id)}${btn('from-topic', '开始创作', 'feather', '', t.id)}</div></div>`
             )
             .join('') ||
-          empty(
-            'bulb',
-            '准备写点什么？',
-            '从资讯流选取一条或多条素材，也可以先记下想法。',
-            btn('go', '浏览资讯', 'news', 'primary', 'feed')
-          )
+          (tasks.length
+            ? ''
+            : empty(
+                'bulb',
+                '准备写点什么？',
+                '从资讯流选取一条或多条素材，也可以先记下想法。',
+                btn('go', '浏览资讯', 'news', 'primary', 'feed')
+              ))
         }</div>`
       );
     } else if (page === 'drafts') {
       header('草稿箱', btn('compose', '新建创作', 'plus', 'primary'));
       content(
         '共 ' + drafts.length + ' 份草稿',
-        `<div class="rows">${
+        `<div class="rows">${ongoing.map(jobRow).join('')}${
           drafts
             .map(
               (d) => `<button class="record draft" data-action="open-draft" data-id="${d.id}">${pill(d.platform)}
         <div class="record-body"><b class="plain-title">${esc(d.title)}</b><small>${draftLabel(d.mode)} · ${stamp(d.updatedAt)} 更新</small></div>${i('chevron-right')}</button>`
             )
             .join('') ||
-          empty(
-            'files',
-            '还没有草稿',
-            '从一条资讯或一个选题开始写作。',
-            btn('compose', '新建创作', 'feather', 'primary')
-          )
+          (tasks.length
+            ? ''
+            : empty(
+                'files',
+                '还没有草稿',
+                '从一条资讯或一个选题开始写作。',
+                btn('compose', '新建创作', 'feather', 'primary')
+              ))
         }</div>`
       );
     } else {
@@ -333,8 +379,12 @@ export function makeEditor({
   async function action(action, id, button) {
     const topic = state().topics.find((t) => t.id === id);
     switch (action) {
-      case 'abort':
-        return controller?.abort();
+      case 'accept-idea': {
+        const job = state().jobs.find((j) => j.id === id);
+        const idea = job?.suggestions?.find((item) => item.key === button.dataset.key);
+        if (!idea) return toast('推荐已更新，请重新打开选题库');
+        return topicForm(idea.items, { ...idea, ideaJobId: id, ideaKey: idea.key });
+      }
       case 'back':
         return render('drafts');
       case 'topic-new':
@@ -424,8 +474,7 @@ export function makeEditor({
     topicForm,
     compose,
     reset,
-    busy: () => !!controller,
-    dirty: () => dirty || !!controller,
-    canLeave: () => !controller && (!dirty || confirm('修改尚未保存，确认离开？')),
+    dirty: () => dirty,
+    canLeave: () => !dirty || confirm('修改尚未保存，确认离开？'),
   };
 }

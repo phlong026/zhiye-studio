@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { normalizeSource, collectSource, providerStatus } from './sources.mjs';
 import { skills, buildPrompt, outlineDraft, generateDraft, suggestTopics } from './writing.mjs';
+import { createJobs } from './jobs.mjs';
 
 const platforms = ['wechat', 'x', 'xhs'];
 const initialFeeds = [
@@ -303,19 +304,29 @@ export function createStudio({
       input.version
     );
   }
+  function reference({ id, title, url, sourceName }) {
+    return { id, title, url, sourceName };
+  }
   function saveTopic(input) {
     const items = loadItems(input.itemIds);
-    return save(
-      'topic',
-      {
-        title: field(input.title, '选题', 1000),
-        angle: field(input.angle, '切入角度', 3000, true),
-        itemIds: items.map((i) => i.id),
-        items: items.map(({ id, title, url, sourceName }) => ({ id, title, url, sourceName })),
-      },
-      input.id,
-      input.version
-    );
+    const topic = {
+      title: field(input.title, '选题', 1000),
+      angle: field(input.angle, '切入角度', 3000, true),
+      itemIds: items.map((i) => i.id),
+      items: items.map(reference),
+    };
+    if (!input.ideaJobId && !input.ideaKey) return save('topic', topic, input.id, input.version);
+    check(!input.id && input.ideaJobId && input.ideaKey, '请重新选择一条推荐');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      jobs.accept(input.ideaJobId, input.ideaKey, topic.itemIds);
+      const result = save('topic', topic);
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   }
   function brief(input) {
     check(platforms.includes(input.platform), '请选择目标平台');
@@ -351,10 +362,17 @@ export function createStudio({
       })),
     };
   }
-  async function ideas(input, signal) {
+  function ideaItems(input) {
     const items = loadItems(input.itemIds);
     check(items.length && items.every((item) => item.type !== 'manual'), '请选择公开的订阅资讯');
-    return suggest(items, { signal });
+    return items.map((item) => ({
+      ...reference(item),
+      type: item.type,
+      summary: Array.from(item.summary).slice(0, 400).join(''),
+    }));
+  }
+  async function ideas(input, signal) {
+    return suggest(ideaItems(input), { signal });
   }
   function prompt(input) {
     const example = {
@@ -374,18 +392,56 @@ export function createStudio({
     if (input.mode === 'ai') result = await generate(b, { signal });
     if (input.mode === 'outline') result = outlineDraft(b);
     signal?.throwIfAborted();
-    return save('draft', {
+    return save('draft', draftContent(b, input.topicId, input.mode, result));
+  }
+  function draftContent(b, topicId, mode, result) {
+    return {
       ...validateContent(b.platform, result),
       platform: b.platform,
       topic: b.topic,
-      topicId: input.topicId || '',
-      mode: input.mode,
+      topicId: topicId || '',
+      mode,
       angle: b.angle,
       skillIds: b.skills.map((s) => s.id),
       skillNames: b.skills.map((s) => s.name),
-      items: b.items.map(({ id, title, url, sourceName }) => ({ id, title, url, sourceName })),
-    });
+      items: b.items.map(reference),
+    };
   }
+  const jobs = createJobs({
+    db,
+    prepare(input) {
+      if (input.kind === 'ideas') {
+        const items = ideaItems(input);
+        const title = items[0].title + (items.length > 1 ? ' 等 ' + items.length + ' 条素材' : '');
+        return { title, payload: { items } };
+      }
+      const b = brief(input);
+      if (input.topicId) record('topic', input.topicId);
+      return { title: b.topic, platform: b.platform, payload: { brief: b, topicId: input.topicId || '' } };
+    },
+    async execute(kind, payload, signal) {
+      if (kind === 'draft') {
+        const result = await generate(payload.brief, { signal });
+        return draftContent(payload.brief, payload.topicId, 'ai', result);
+      }
+      const results = await suggest(payload.items, { signal });
+      check(results.length, '未得到推荐选题，请更换素材');
+      return results.map(({ title, angle, itemIds }) => ({
+        key: randomUUID(),
+        title,
+        angle,
+        itemIds,
+        items: itemIds.map((id) =>
+          reference(
+            check(
+              payload.items.find((item) => item.id === id),
+              '推荐选题引用了无效素材'
+            )
+          )
+        ),
+      }));
+    },
+  });
   function editDraft(input) {
     const { id, version, updatedAt, ...original } = record('draft', input.id);
     const next = { ...original, ...validateContent(original.platform, input) };
@@ -401,6 +457,7 @@ export function createStudio({
       json_extract(content,'$.platform') AS platform, json_extract(content,'$.mode') AS mode,
       json_extract(content,'$.topicId') AS topicId FROM records WHERE kind='draft' ORDER BY updatedAt DESC,rowid DESC`);
     return {
+      jobs: jobs.list(),
       sources: sources(),
       providers: providerStatus(keys),
       syncing: [...inflight.keys()],
@@ -436,8 +493,14 @@ export function createStudio({
     editDraft,
     ideas,
     prompt,
+    enqueue: jobs.enqueue,
+    jobs: jobs.list,
+    retryJob: jobs.retry,
+    cancelJob: jobs.cancel,
+    waitForJob: jobs.wait,
     draft: (id) => record('draft', id),
     close: () => {
+      jobs.close();
       if (db.isOpen) db.close();
     },
   };

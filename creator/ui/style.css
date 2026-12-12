@@ -226,8 +226,7 @@ small {
 .icon:hover {
   color: var(--jade);
 }
-.spinning svg,
-#working > svg {
+.spinning svg {
   animation: spin 1.2s linear infinite;
 }
 @keyframes spin {
@@ -939,7 +938,38 @@ dialog::backdrop {
 .handoff p {
   margin-top: 10px;
 }
+.recommendations {
+  padding: 18px 20px 20px;
+  margin-bottom: 22px;
+  border-radius: 14px;
+  background: var(--stone);
+}
+.recommendation-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.recommendation-head b,
+.record-body .job-status {
+  color: var(--jade);
+}
+.recommendation-head .btn {
+  margin-left: auto;
+  font-size: 13px;
+  min-height: 30px;
+}
+.recommendation-head b svg {
+  margin-right: 4px;
+}
+.idea-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(258px, 100%), 1fr));
+  gap: 14px;
+}
 .idea {
+  background: white;
+  grid-template-rows: auto 1fr auto;
   border: 1px solid var(--line);
   padding: 15px;
   border-radius: 12px;
@@ -950,7 +980,7 @@ dialog::backdrop {
 }
 .idea:hover {
   border-color: var(--focus);
-  background: var(--stone);
+  background: #fbfffd;
 }
 .idea > span {
   color: var(--jade);
@@ -1087,16 +1117,6 @@ legend small {
   display: flex;
   flex-wrap: wrap;
   color: var(--jade);
-}
-#working:not([hidden]) {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  border-radius: 8px;
-  background: var(--pale);
-  color: var(--jade);
-  font-size: 13px;
 }
 .editor {
   height: 100%;
@@ -1447,6 +1467,15 @@ legend small {
     align-items: flex-start;
     flex-wrap: wrap;
     gap: 10px;
+  }
+  .recommendations {
+    padding: 12px;
+  }
+  .recommendation-head {
+    gap: 4px;
+  }
+  .recommendation-head small {
+    display: none;
   }
   .record .actions {
     margin-left: auto;
