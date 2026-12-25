@@ -4,6 +4,7 @@
   const controls = new Map();
   const badge = '下载视频';
   const feishuBadge = '推送到飞书';
+  const feishuOpenLabel = '打开飞书文档';
   const svgNS = 'http://www.w3.org/2000/svg';
   const platform = navigator.userAgentData?.platform || navigator.platform || '';
   const canUseFeishu = platform
@@ -25,6 +26,20 @@
     }
   }
 
+  function docLink(value) {
+    return /^https:\/\/www\.feishu\.cn\/docx\/[A-Za-z0-9]+$/.test(value || '') ? value : '';
+  }
+
+  function icon(d) {
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute('d', d);
+    svg.append(path);
+    return svg;
+  }
+
   function create(box, parent, number) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -33,12 +48,7 @@
     btn.title = title;
     const name = number ? badge + ' ' + number : badge;
     btn.setAttribute('aria-label', name);
-    const svg = document.createElementNS(svgNS, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    const path = document.createElementNS(svgNS, 'path');
-    path.setAttribute('d', 'M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3');
-    svg.append(path);
+    const svg = icon('M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3');
     const label = document.createElement('span');
     label.setAttribute('aria-live', 'polite');
     label.textContent = badge;
@@ -62,18 +72,31 @@
     btn.type = 'button';
     btn.dataset.zyXFeishu = '';
     btn.title = '将当前 X 主帖和图片保存到已配置的飞书文件夹';
-    const svg = document.createElementNS(svgNS, 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('aria-hidden', 'true');
-    const path = document.createElementNS(svgNS, 'path');
-    path.setAttribute('d', 'M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5');
-    svg.append(path);
+    const svg = icon('M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5');
     const label = document.createElement('span');
     label.setAttribute('aria-live', 'polite');
     label.textContent = feishuBadge;
     btn.append(svg, label);
-    feishu = { btn, label, id: note.id, url: note.url, row, busy: false, finished: false, state: null, version: 0 };
-    slot.append(btn);
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.dataset.zyXFeishuOpen = '';
+    open.textContent = feishuOpenLabel;
+    open.hidden = true;
+    open.title = '在新标签页打开这篇飞书文档';
+    open.prepend(icon('M14 4h6v6m0-6-9 9M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5'));
+    feishu = {
+      btn,
+      label,
+      open,
+      id: note.id,
+      url: note.url,
+      row,
+      busy: false,
+      finished: false,
+      state: null,
+      version: 0,
+    };
+    slot.append(btn, open);
     refreshFeishuState();
   }
 
@@ -85,6 +108,7 @@
   function closeFeishu() {
     stopPolling();
     feishu?.btn.remove();
+    feishu?.open.remove();
     feishu = null;
   }
 
@@ -97,9 +121,9 @@
     return '正在推送到飞书';
   }
 
-  function renderFeishu(state, fresh = false) {
+  function renderFeishu(state) {
     if (!feishu) return;
-    const { btn, label } = feishu;
+    const { btn, label, open } = feishu;
     const kind = state?.kind;
     let text = feishuBadge;
     let title = '将当前 X 主帖和图片保存到已配置的飞书文件夹';
@@ -116,9 +140,6 @@
       if (missing) {
         text = '已保存（缺 ' + missing + ' 图）';
         title = '已保存，但 ' + missing + ' 张图片改为原图链接。点击打开飞书文档';
-      } else if (state.reused || !fresh) {
-        text = '查看飞书文档';
-        title = '点击打开已保存的飞书文档';
       } else {
         text = '已保存到飞书';
         title = '点击打开飞书文档';
@@ -139,6 +160,8 @@
     else delete btn.dataset.state;
     label.textContent = text;
     btn.title = title;
+    const link = docLink(state?.url);
+    open.hidden = !link;
     stopPolling();
     if (kind === 'progress' && !feishu.busy) {
       pollTimer = setTimeout(() => {
@@ -199,7 +222,7 @@
     }
     if (current.state?.kind === 'setup' || current.state?.kind === 'settings' || current.state?.settings) {
       current.busy = true;
-      renderFeishu(current.state, true);
+      renderFeishu(current.state);
       try {
         const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-open-settings' });
         if (result?.error && current === feishu) current.btn.title = result.error;
@@ -208,7 +231,7 @@
       } finally {
         if (current === feishu) {
           current.busy = false;
-          renderFeishu(current.state, true);
+          renderFeishu(current.state);
         }
       }
       return;
@@ -216,7 +239,7 @@
     const detail = noPosts() ? null : detailPlacement();
     const note = detail ? readDetailNote(detail, true) : null;
     if (!note) {
-      renderFeishu({ kind: 'error', message: '原帖尚未加载完整，请展开后重试。' }, true);
+      renderFeishu({ kind: 'error', message: '原帖尚未加载完整，请展开后重试。' });
       return;
     }
     current.busy = true;
@@ -227,13 +250,25 @@
       if (current !== feishu) return;
       current.finished = true;
       current.busy = false;
-      renderFeishu(result || { kind: 'error', message: '后台没有返回保存结果。' }, true);
+      renderFeishu(result || { kind: 'error', message: '后台没有返回保存结果。' });
     } catch {
       if (current === feishu) {
         current.finished = true;
         current.busy = false;
-        renderFeishu({ kind: 'error', message: '连接后台失败，请刷新原帖后重试。' }, true);
+        renderFeishu({ kind: 'error', message: '连接后台失败，请刷新原帖后重试。' });
       }
+    }
+  }
+
+  async function openFeishu() {
+    const current = feishu;
+    const url = docLink(current?.state?.url);
+    if (!current || !url) return;
+    try {
+      const result = await chrome.runtime.sendMessage({ kind: 'zy-open-feishu-doc', url });
+      if (result?.error && current === feishu) current.open.title = result.error;
+    } catch {
+      if (current === feishu) current.open.title = '无法打开飞书文档，请检查浏览器标签页设置';
     }
   }
 
@@ -300,13 +335,20 @@
       (event) => {
         const download = event.target.closest?.('[data-zy-x-download]');
         const push = event.target.closest?.('[data-zy-x-feishu]');
+        const open = event.target.closest?.('[data-zy-x-feishu-open]');
         const control = download ? buttons.get(download) : null;
-        if ((!control || !event.isTrusted) && !(push && feishu?.btn === push && event.isTrusted)) return;
+        if (
+          (!control || !event.isTrusted) &&
+          !(push && feishu?.btn === push && event.isTrusted) &&
+          !(open && feishu?.open === open && event.isTrusted)
+        )
+          return;
         if (kind.startsWith('key') && !['Enter', ' '].includes(event.key)) return;
         event.stopPropagation();
         if (kind !== 'click') return;
         event.preventDefault();
-        if (push && feishu?.btn === push) activateFeishu();
+        if (open && feishu?.open === open) openFeishu();
+        else if (push && feishu?.btn === push) activateFeishu();
         else if (control) activate(download, control);
       },
       true
@@ -361,7 +403,12 @@
     if (detail && note && slot) {
       if (feishu && (feishu.id !== note.id || feishu.url !== note.url || feishu.row !== detail.row)) closeFeishu();
       if (!feishu) createFeishu(note, detail.row);
-      if (feishu.btn.parentElement !== slot || feishu.btn.nextElementSibling) slot.append(feishu.btn);
+      if (
+        feishu.btn.parentElement !== slot ||
+        feishu.btn.nextElementSibling !== feishu.open ||
+        feishu.open.parentElement !== slot
+      )
+        slot.append(feishu.btn, feishu.open);
     } else if (feishu) {
       closeFeishu();
     }

@@ -125,10 +125,51 @@ button[data-zy-x-download]:disabled { cursor: default; }
 }
 [data-zy-x-slot] button[data-zy-x-feishu][data-state="busy"] { opacity: .86; }
 [data-zy-x-slot] button[data-zy-x-feishu]:disabled { cursor: default; box-shadow: none; }
+[data-zy-x-slot] button[data-zy-x-feishu-open] {
+  all: initial;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  box-sizing: border-box;
+  padding: 3px 10px;
+  border: 1px solid #9db9f5;
+  border-radius: 999px;
+  background-color: #f4f7ff;
+  color: #1849b8;
+  font: 600 13px/18px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  pointer-events: auto !important;
+  transition: color .14s, border-color .14s, background-color .14s;
+}
+[data-zy-x-slot] button[data-zy-x-feishu-open][hidden] { display: none !important; }
+[data-zy-x-slot] button[data-zy-x-feishu-open] svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+[data-zy-x-slot] button[data-zy-x-feishu-open]:hover {
+  border-color: #6f97e8;
+  background-color: #e7efff;
+  color: #123c9d;
+  text-decoration: none;
+}
+[data-zy-x-slot] button[data-zy-x-feishu-open]:focus-visible {
+  outline: 2px solid #8fb1ff;
+  outline-offset: 2px;
+}
 @media (max-width: 520px) {
   [data-zy-x-slot] { margin-inline-start: 9px; gap: 5px; }
   [data-zy-x-slot] button[data-zy-x-download]:not([data-state]) span { display: none; }
   [data-zy-x-slot] button[data-zy-x-feishu] { padding-inline: 7px; font-size: 12px; }
+  [data-zy-x-slot] button[data-zy-x-feishu-open] { padding-inline: 7px; font-size: 12px; }
 }
 
 button[data-zy-x-download][data-zy-x-after] { position: static !important; margin: 4px 0 10px; }

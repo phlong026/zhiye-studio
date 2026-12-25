@@ -270,20 +270,34 @@ test('文字和图文笔记在主帖浏览量右侧显示推送到飞书，推�
   assert.equal(push[0].textContent, '推送到飞书');
   assert.match(push[0].closest('.stats').textContent, /7,295 Views/);
   assert.equal(push[0].parentElement, push[0].closest('.stats').lastElementChild);
-  assert.equal(push[0].parentElement.lastElementChild, push[0]);
+  assert.equal(push[0].parentElement.firstElementChild, push[0]);
+  const open = doc.querySelector('[data-zy-x-feishu-open]');
+  assert(open);
+  assert.equal(open.hidden, true);
   press('click', push[0]);
   await tick();
   assert.equal(push[0].textContent, '已保存到飞书');
+  assert.equal(open.hidden, false);
+  assert.equal(open.textContent, '打开飞书文档');
+  assert.equal(open.tagName, 'BUTTON');
+  assert.equal(open.type, 'button');
+  assert.equal(open.hasAttribute('href'), false);
+  assert.equal(open.title, '在新标签页打开这篇飞书文档');
+  assert.equal(open.parentElement, push[0].parentElement);
+  assert.equal(open.previousElementSibling, push[0]);
   const saved = messages.find((message) => message.kind === 'zy-feishu-inline-save');
   assert.equal(saved.note.url, 'https://x.com/writer/status/123');
   assert.deepEqual([...saved.note.blocks].map((block) => block.type), ['p', 'image']);
-  press('click', push[0]);
+  press('click', open);
   await tick();
   assert.deepEqual(opens, [documentUrl]);
+  press('click', push[0]);
+  await tick();
+  assert.deepEqual(opens, [documentUrl, documentUrl]);
   assert.equal(messages.filter((message) => message.kind === 'zy-feishu-inline-save').length, 1);
 });
 
-test('X 长文识别正文标题和段落，旧帖已有文档时显示查看入口', async (t) => {
+test('X 长文识别正文标题和段落，旧帖已有文档时显示已保存状态和打开入口', async (t) => {
   const documentUrl = 'https://www.feishu.cn/docx/articleDoc123';
   const runtime = async (message) => {
     if (message.kind === 'zy-feishu-inline-state')
@@ -300,10 +314,15 @@ test('X 长文识别正文标题和段落，旧帖已有文档时显示查看入
   await tick();
   const push = doc.querySelector('[data-zy-x-feishu]');
   assert(push);
-  assert.equal(push.textContent, '查看飞书文档');
+  assert.equal(push.textContent, '已保存到飞书');
+  const open = doc.querySelector('[data-zy-x-feishu-open]');
+  assert(open);
+  assert.equal(open.hidden, false);
+  assert.equal(open.tagName, 'BUTTON');
+  assert.equal(open.hasAttribute('href'), false);
   press('click', push);
   await tick();
-  assert.equal(push.title, '点击打开已保存的飞书文档');
+  assert.equal(push.title, '点击打开飞书文档');
 });
 
 test('后台推送进度会直接更新到主帖按钮，完成后保持后台会话状态', async (t) => {
@@ -317,24 +336,40 @@ test('后台推送进度会直接更新到主帖按钮，完成后保持后台�
   await frame();
   await tick();
   const push = doc.querySelector('[data-zy-x-feishu]');
+  const open = doc.querySelector('[data-zy-x-feishu-open]');
   receive({ kind: 'zy-feishu-state', id: '123', state: { kind: 'progress', message: '正在上传飞书 3 / 8…' } });
   assert.equal(push.textContent, '正在推送 3/8');
   assert.equal(push.disabled, true);
+  assert.equal(open.hidden, true);
+  receive({
+    kind: 'zy-feishu-state',
+    id: '123',
+    state: { kind: 'progress', message: '正在上传飞书 3 / 8…', url: 'https://www.feishu.cn/docx/partialDoc123' },
+  });
+  assert.equal(open.hidden, false);
+  assert.equal(open.hasAttribute('href'), false);
   receive({
     kind: 'zy-feishu-state',
     id: '123',
     state: { kind: 'done', url: 'https://www.feishu.cn/docx/progressDoc123' },
   });
-  assert.equal(push.textContent, '查看飞书文档');
+  assert.equal(push.textContent, '已保存到飞书');
   assert.equal(push.disabled, false);
+  assert.equal(open.hidden, false);
+  assert.equal(open.hasAttribute('href'), false);
 });
 
 test('未配置飞书时主帖按钮提示配置，后台没有返回时显示重新推送', async (t) => {
   const runtime = async (message) => {
     if (message.kind === 'zy-feishu-inline-state') return { configured: false, state: null };
     if (message.kind === 'zy-feishu-open-settings') return { ok: true };
+    if (message.kind === 'zy-open-feishu-doc') {
+      opens.push(message.url);
+      return { ok: true };
+    }
     return { id: 1 };
   };
+  const opens = [];
   const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
     '<div data-testid="tweetText">纯文字笔记</div>' + stats() + '</article>';
   const { doc, frame, messages, receive, press } = await page(t, html, '/writer/status/123', payload, runtime);
@@ -353,6 +388,30 @@ test('未配置飞书时主帖按钮提示配置，后台没有返回时显示�
   });
   assert.equal(push.textContent, '重新推送');
   assert.match(push.title, /复用上次创建/);
+  const open = doc.querySelector('[data-zy-x-feishu-open]');
+  assert.equal(open.hidden, false);
+  assert.equal(open.textContent, '打开飞书文档');
+  assert.equal(open.tagName, 'BUTTON');
+  assert.equal(open.hasAttribute('href'), false);
+  press('click', open);
+  await tick();
+  assert.deepEqual(opens, ['https://www.feishu.cn/docx/partialDoc123']);
+  receive({
+    kind: 'zy-feishu-state',
+    id: '123',
+    state: { kind: 'error', message: '原帖读取失败' },
+  });
+  assert.equal(open.hidden, true);
+  receive({
+    kind: 'zy-feishu-state',
+    id: '123',
+    state: { kind: 'error', message: '无效链接', url: 'https://example.com/docx/not-feishu' },
+  });
+  assert.equal(open.hidden, true);
+  assert.equal(open.hasAttribute('href'), false);
+  press('click', open);
+  await tick();
+  assert.deepEqual(opens, ['https://www.feishu.cn/docx/partialDoc123']);
 });
 
 test('较晚返回的旧会话状态不会覆盖已经完成的后台推送结果', async (t) => {
