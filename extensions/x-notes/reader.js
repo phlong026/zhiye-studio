@@ -1,6 +1,7 @@
 import { format, normalize, standaloneMarkdown, two } from './layout.js';
 import { buildArchive, fetchAsset } from './archive.js';
 import { withTitle } from './mp4-title.js';
+import { feishuControls } from './feishu-controls.js';
 
 const get = (id) => document.getElementById(id);
 const make = (tag, text, cls) => {
@@ -13,6 +14,7 @@ const selections = new Map();
 let notes = [];
 let note;
 let packing;
+const feishu = feishuControls();
 
 function status(message, problem = false) {
   get('status').classList.toggle('problem', problem);
@@ -111,6 +113,7 @@ function videoRow(block) {
 }
 function display(lookup = true) {
   note = notes[get('posts').selectedIndex];
+  feishu.show(note);
   selections.clear();
   status('');
   document.title = note.summary + ' · 知页';

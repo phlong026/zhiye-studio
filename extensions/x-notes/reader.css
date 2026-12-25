@@ -75,3 +75,26 @@ progress { width: 100%; height: 8px; accent-color: var(--jade); }
 .embed input { margin: 0; accent-color: var(--jade); }
 .embed + .hint { margin-top: 6px; }
 .video-name { font: inherit; font-size: 13px; width: 100%; border: 1px solid #d6e1dc; border-radius: 8px; color: inherit; margin: 8px 0; padding: 8px 9px; }
+
+.feishu-row { display: flex; gap: 8px; border-top: 1px solid var(--rule); padding-top: 16px; margin-top: 16px; }
+#feishu { flex: 1; color: var(--jade); background: #f1f8f5; border-color: #c1dcd1; }
+#feishu:hover { background: #e4f2ec; }
+#feishuSettings { padding: 10px; }
+#feishuStatus:not(:empty), #feishuError:not(:empty) { margin-top: 10px; font-size: 13px; overflow-wrap: anywhere; }
+#feishuStatus { color: var(--muted); }
+#feishuStatus.problem, #feishuError { color: #913d17; }
+#feishuLink { display: inline-block; margin-top: 6px; font-weight: 550; }
+#emptyFeishu { margin: 18px 0 0 14px; }
+#feishuDialog { width: min(430px, 100% - 32px); border: 1px solid var(--rule); border-radius: 16px; color: inherit; padding: 22px; box-shadow: 0 14px 56px #122e2621; }
+#feishuDialog::backdrop { background: #11282259; }
+#feishuDialog h2 { font-size: 19px; }
+#feishuCancel, #feishuForget { border: 0; color: var(--muted); padding: 7px; }
+#feishuCancel svg { width: 20px; height: 20px; }
+.connection { background: #f2f7f5; display: flex; gap: 12px; align-items: center; padding: 12px; border-radius: 10px; font-size: 13px; margin-top: 18px; }
+#feishuAccount { flex: 1; overflow-wrap: anywhere; }
+#feishuLogin { color: var(--jade); padding: 6px 10px; }
+#feishuDialog label { display: block; font-weight: 600; margin: 20px 0 7px; }
+#feishuFolder { font: inherit; color: inherit; padding: 10px 12px; width: 100%; border: 1px solid #c2d4cd; border-radius: 9px; }
+#feishuDialog .hint { font-size: 13px; margin-top: 9px; }
+.feishu-actions { margin-top: 24px; display: flex; align-items: center; }
+#feishuConfirm { padding: 9px 18px; margin-left: auto; }

@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { normalize } from '../x-notes/layout.js';
+import { feishuDocument, feishuImageLink } from '../x-notes/feishu-blocks.js';
+
+const url = 'https://x.com/author/status/12345';
+const src = 'https://pbs.twimg.com/media/photo?format=jpg&name=small';
+const paragraph = (type, text) => ({ type, runs: [{ text }] });
+const note = (blocks, extra = {}) => normalize({ url, author: '作者', handle: '@author', blocks, ...extra });
+const textOf = ({ elements }) => elements.map(({ text_run }) => text_run.content).join('');
+const hrefOf = ({ text_run }) => decodeURIComponent(text_run.text_element_style.link.url);
+
+test('文档标题独立，按原顺序写入署名、日期、原帖、截断提示和飞书原生段落', () => {
+  const input = note(
+    [
+      ...[1, 2, 3, 4, 5, 6].map((n) => paragraph('h' + n, '第' + n + '级')),
+      paragraph('p', '正文'),
+      paragraph('ul', '无序'),
+      paragraph('ol', '有序'),
+      paragraph('blockquote', '引用'),
+      paragraph('pre', 'a()\n\tb()'),
+      { type: 'hr' },
+      paragraph('figcaption', '图注'),
+    ],
+    { title: '我的长文', timeLabel: '昨晚 9 点', truncated: true }
+  );
+  const before = structuredClone(input);
+  const { title, blocks, images } = feishuDocument(input);
+  assert.deepEqual(input, before);
+  assert.equal(title, '我的长文');
+  assert(!JSON.stringify(blocks).includes(title));
+  assert.deepEqual(images, []);
+  assert.deepEqual(
+    blocks.map((b) => b.block_type),
+    [2, 15, 3, 4, 5, 6, 7, 8, 2, 12, 13, 15, 14, 22, 2]
+  );
+  assert.match(textOf(blocks[0].text), /作者.*@author.*昨晚 9 点.*原帖/);
+  assert.equal(hrefOf(blocks[0].text.elements.at(-1)), url);
+  assert.match(textOf(blocks[1].quote), /未完全展开/);
+  for (let i = 1; i <= 6; i++) assert.equal(textOf(blocks[1 + i]['heading' + i]), '第' + i + '级');
+  assert.equal(textOf(blocks[9].bullet), '无序');
+  assert.equal(textOf(blocks[10].ordered), '有序');
+  assert.equal(textOf(blocks[11].quote), '引用');
+  assert.equal(textOf(blocks[12].code), 'a()\n\tb()');
+  assert.equal(blocks[12].code.style.language, 1);
+  assert.deepEqual(blocks[13].divider, {});
+  assert.equal(textOf(blocks[14].text), '图注');
+});
+
+test('行内样式按片段保留，链接只做一次飞书编码，不带入无效网址', () => {
+  const href = 'https://example.org/文档?name=A%20B&lang=中文#片段';
+  const input = note([
+    {
+      type: 'p',
+      runs: [
+        { text: '参见 ', bold: true },
+        { text: '文档', href, italic: true, code: true, strike: true },
+        { text: '（失效）', href: 'javascript:alert(1)' },
+        { text: '', href },
+        { text: '尾' },
+      ],
+    },
+  ]);
+  const { title, blocks } = feishuDocument(input);
+  assert.equal(title, input.summary);
+  const { elements } = blocks[1].text;
+  assert.equal(textOf(blocks[1].text), '参见 文档（失效）尾');
+  assert.deepEqual(elements[0].text_run.text_element_style, { bold: true });
+  assert.deepEqual(elements[1].text_run.text_element_style, {
+    italic: true,
+    strikethrough: true,
+    inline_code: true,
+    link: { url: encodeURIComponent(new URL(href).href) },
+  });
+  assert(!elements.slice(2).some((e) => e.text_run.text_element_style?.link));
+  assert(elements.every((e) => e.text_run.content.length));
+});
+
+test('图片索引包含元数据和已拆分的段落，成功不重复原图链接，视频仅链接原帖', () => {
+  const input = note([
+    paragraph('p', '长'.repeat(5010)),
+    { type: 'image', src },
+    { type: 'video', options: [{ url: 'https://video.twimg.com/amplify_video/7/vid/avc1/1280x720/v.mp4' }] },
+    { type: 'image', src },
+    paragraph('p', '结尾'),
+  ]);
+  const { blocks, images } = feishuDocument(input);
+  const start = blocks.length - 4;
+  assert(start > 2);
+  assert.deepEqual(images, [
+    { index: start, src },
+    { index: start + 2, src },
+  ]);
+  for (const { index } of images) assert.deepEqual(blocks[index], { block_type: 27, image: {} });
+  assert.doesNotMatch(JSON.stringify(blocks), /twimg\.com|\.mp4/);
+  const video = blocks[start + 1].text;
+  assert.match(textOf(video), /视频.*原帖/);
+  assert.equal(hrefOf(video.elements[0]), url);
+  assert.equal(textOf(blocks.at(-1).text), '结尾');
+  const fallback = feishuImageLink(src);
+  assert.equal(fallback.block_type, 2);
+  assert.match(textOf(fallback.text), /原图/);
+  assert.equal(hrefOf(fallback.text.elements[0]), src);
+  assert.doesNotMatch(JSON.stringify(feishuImageLink('https://pbs.twimg.com.evil.invalid/a')), /link|evil/);
+});
+
+test('超长文字与多段样式均有界，分块保留组合表情、换行与链接，不丢正文', () => {
+  const emoji = '👩🏽‍💻';
+  const body = '文'.repeat(1999) + emoji.repeat(901) + '\n结尾';
+  const runs = Array.from({ length: 350 }, (_, n) => ({ text: String(n), bold: n % 2 === 1 }));
+  const input = note(
+    [
+      { type: 'p', runs: [{ text: body, href: url }] },
+      { type: 'p', runs },
+    ],
+    { title: '题'.repeat(798) + emoji.repeat(10) }
+  );
+  const { blocks, title } = feishuDocument(input);
+  assert(title.length <= 800 && title.length > 0);
+  assert(!title.replaceAll(emoji, '').includes('👩'));
+  const pieces = blocks.slice(1).map((b) => b.text);
+  assert.equal(pieces.map(textOf).join(''), body + runs.map((r) => r.text).join(''));
+  for (const piece of pieces) {
+    assert(piece.elements.length <= 100 && textOf(piece).length <= 2000);
+    assert(textOf(piece).isWellFormed());
+    assert(!textOf(piece).replaceAll(emoji, '').includes('👩'));
+    if (textOf(piece).includes('文') || textOf(piece).includes(emoji)) assert.equal(hrefOf(piece.elements[0]), url);
+  }
+});
+
+test('过滤空片段与控制字符，拒绝异常来源，非法链接不能变成可点击内容', () => {
+  const input = note([paragraph('p', ''), paragraph('p', '甲\0乙\uD800\r\n丙')], { author: '@author' });
+  input.blocks[1].runs[0].href = 'https://user:password@example.org/';
+  const { blocks } = feishuDocument(input);
+  assert.equal(blocks.length, 2);
+  assert.equal(textOf(blocks[0].text).match(/@author/g).length, 1);
+  assert.equal(textOf(blocks[1].text), '甲乙�\n丙');
+  assert.doesNotMatch(JSON.stringify(blocks), /password/);
+  assert.throws(() => feishuDocument({ ...input, url: 'https://x.com.evil.invalid/' }), /原帖/);
+});

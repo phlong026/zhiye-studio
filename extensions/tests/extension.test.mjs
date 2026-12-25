@@ -24,9 +24,9 @@ await import('../x-notes/worker.js');
 function send(message, url) {
   return new Promise((resolve) => worker(message, { id, url }, resolve));
 }
-test('MV3 只申请下载和媒体域权限，安装文件齐全，工具栏打开对应的阅读页', () => {
+test('MV3 只申请下载、任务状态、本机助手和媒体域权限，安装文件齐全，工具栏打开对应的阅读页', () => {
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['downloads']);
+  assert.deepEqual(manifest.permissions, ['downloads', 'storage', 'nativeMessaging']);
   for (const url of manifest.host_permissions) assert.match(url, /^https:\/\/(video(-s)?|pbs|cdn\.syndication)\.twimg\.com\/\*$/);
   for (const file of [manifest.background.service_worker, ...Object.values(manifest.icons),
     ...manifest.content_scripts.flatMap((s) => [...s.js, ...(s.css || [])])]) assert(load(file).length);

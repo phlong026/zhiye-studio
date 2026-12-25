@@ -1,3 +1,4 @@
+import { saveToFeishu } from './feishu.js';
 import './shared.js';
 import { publicVideos } from './public-video.js';
 
@@ -10,6 +11,10 @@ chrome.action.onClicked.addListener((tab) => {
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !msg?.kind) return;
   const page = sender.url?.split('#')[0];
+  if (msg.kind === 'zy-feishu-save' && page === chrome.runtime.getURL('reader.html')) {
+    saveToFeishu(msg).then(respond, () => respond({kind:'error',message:'无法更新保存状态，请检查飞书文件夹。'}));
+    return true;
+  }
   const allowed = Zhiye.xPage.test(page) || page === chrome.runtime.getURL('reader.html');
   if (allowed && msg.kind === 'zy-lookup') {
     publicVideos(String(msg.id)).then((videos) => respond({ videos }));
