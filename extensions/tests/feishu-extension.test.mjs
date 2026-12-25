@@ -36,6 +36,9 @@ function event() {
 const connected = [];
 const changes = event(),
   values = {};
+const localValues = {};
+const opened = [];
+const tabMessages = [];
 const session = {
   async get(key) {
     return { [key]: values[key] };
@@ -45,11 +48,34 @@ const session = {
     for (const [key, newValue] of Object.entries(data)) changes.fire({ [key]: { newValue } }, 'session');
   },
 };
+const local = {
+  async get(key) {
+    return { [key]: localValues[key] };
+  },
+  async set(data) {
+    Object.assign(localValues, data);
+    for (const [key, newValue] of Object.entries(data)) changes.fire({ [key]: { newValue } }, 'local');
+  },
+  async remove(key) {
+    delete localValues[key];
+    changes.fire({ [key]: { oldValue: key } }, 'local');
+  },
+};
 let worker;
 globalThis.chrome = {
   action: { onClicked: event() },
-  storage: { session, onChanged: changes },
-  tabs: { sendMessage: async () => ({ notes: [note, other] }) },
+  storage: { session, local, onChanged: changes },
+  tabs: {
+    async sendMessage(tab, message) {
+      tabMessages.push([tab, message]);
+      if (message?.kind === 'zy-read') return { notes: [note, other] };
+      return {};
+    },
+    async create(options) {
+      opened.push(options);
+      return { id: 1 };
+    },
+  },
   runtime: {
     id: 'demo',
     getURL: (key) => ext + key,
@@ -60,6 +86,9 @@ globalThis.chrome = {
     },
     sendMessage(msg) {
       return new Promise((resolve) => worker(msg, { id: 'demo', url: reader }, resolve));
+    },
+    __send(msg, sender) {
+      return new Promise((resolve) => worker(msg, sender, resolve));
     },
     connectNative(name) {
       assert.equal(name, 'cn.zhiye.feishu');
@@ -235,7 +264,7 @@ test('即使最后一次写入浏览器状态失败，也不能丢失已成功�
 
 test('不支持本机助手的系统隐藏飞书入口，不影响本地按钮', async (t) => {
   const html = readFileSync(new URL('../x-notes/reader.html', import.meta.url), 'utf8');
-  const w = new JSDOM(html, { url: reader, pretendToBeVisual: true }).window;
+  const w = new JSDOM(html, { url: reader.replace('#42', '?settings=1#42'), pretendToBeVisual: true }).window;
   t.after(() => w.close());
   Object.defineProperty(w.navigator, 'platform', { value: 'Win32' });
   w.scrollTo = () => {};
@@ -245,4 +274,234 @@ test('不支持本机助手的系统隐藏飞书入口，不影响本地按钮',
   assert(document.querySelector('.feishu-row').hidden);
   assert(document.getElementById('emptyFeishu').hidden);
   assert(!document.getElementById('markdown').disabled);
+});
+
+test('X 主帖可一键在后台推送并恢复进度和文档链接', async () => {
+  localValues['zhiye.feishu'] = config;
+  const raw = {
+    url: note.url,
+    id: note.id,
+    title: '主帖标题',
+    author: '原作者',
+    handle: '@a',
+    article: true,
+    blocks: [
+      { type: 'p', runs: [{ text: '正文', bold: true }] },
+      { type: 'image', src: 'https://pbs.twimg.com/media/example.jpg' },
+    ],
+  };
+  const sender = {
+    id: 'demo',
+    url: note.url,
+    tab: { id: 77 },
+  };
+  const start = connected.length;
+  const saving = chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note: raw }, sender);
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  assert.equal(port.posted[0].kind, 'save');
+  assert.equal(port.posted[0].folder, config.folder);
+  assert.equal(port.posted[0].account, config.account);
+  assert.equal(port.posted[0].note.id, note.id);
+  assert.equal(port.posted[0].note.article, true);
+  assert.deepEqual(port.posted[0].note.blocks.map((block) => block.type), ['p', 'image']);
+  assert.equal(port.posted[0].note.blocks[0].runs[0].bold, true);
+  port.onMessage.fire({ kind: 'progress', message: '正在上传飞书 3 / 8…' });
+  await waitFor(() => tabMessages.some(([, message]) => message?.kind === 'zy-feishu-state'));
+  const progress = tabMessages.findLast(([, message]) => message?.kind === 'zy-feishu-state');
+  assert.equal(progress[0], 77);
+  assert.equal(progress[1].id, note.id);
+  assert.equal(progress[1].state.kind, 'progress');
+  port.onMessage.fire({ kind: 'done', url: documentUrl });
+  const result = await saving;
+  assert.equal(result.kind, 'done');
+  assert.equal(result.url, documentUrl);
+  const state = await chrome.runtime.__send({ kind: 'zy-feishu-inline-state' }, sender);
+  assert.equal(state.configured, true);
+  assert.equal(state.state.kind, 'done');
+  assert.equal(state.state.url, documentUrl);
+  assert(!JSON.stringify(state).includes(config.folder));
+  assert(!JSON.stringify(state).includes(config.account));
+});
+
+test('页面内推送只接受同一篇 X 帖子，普通网页和错配编号不会启动本机助手', async () => {
+  localValues['zhiye.feishu'] = config;
+  const raw = { ...note };
+  const start = connected.length;
+  for (const sender of [
+    { id: 'demo', url: note.url },
+    { id: 'demo', url: note.url, tab: { id: 78, url: 'https://x.com/a/status/121' } },
+    { id: 'demo', url: note.url, origin: 'https://example.com', tab: { id: 78, url: note.url } },
+    { id: 'demo', url: 'https://example.com/a/status/120', tab: { id: 78, url: 'https://example.com/a/status/120' } },
+  ]) {
+    const result = await chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note: raw }, sender);
+    assert.equal(result.kind, 'error');
+  }
+  const mismatch = await chrome.runtime.__send(
+    { kind: 'zy-feishu-inline-save', note: { ...raw, id: '121', url: 'https://x.com/a/status/121' } },
+    { id: 'demo', url: note.url, tab: { id: 78, url: note.url } }
+  );
+  assert.equal(mismatch.kind, 'error');
+  assert.equal(connected.length, start);
+});
+
+test('未配置时点击只打开设置页，不创建云端或本机任务；文档链接只允许飞书域名', async () => {
+  delete localValues['zhiye.feishu'];
+  const sender = {
+    id: 'demo',
+    url: note.url,
+    tab: { id: 79, url: note.url },
+  };
+  const start = connected.length;
+  opened.length = 0;
+  const result = await chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note }, sender);
+  assert.equal(result.kind, 'settings');
+  assert.equal(connected.length, start);
+  assert.match(opened.at(-1).url, /reader\.html\?settings=1#79$/);
+  opened.length = 0;
+  assert.equal((await chrome.runtime.__send({ kind: 'zy-feishu-open-settings' }, sender)).ok, true);
+  assert.match(opened[0].url, /reader\.html\?settings=1#79$/);
+  const missing = await chrome.runtime.__send({ kind: 'zy-feishu-inline-state' }, sender);
+  assert.deepEqual(missing, { configured: false, state: null });
+  opened.length = 0;
+  assert.equal((await chrome.runtime.__send({ kind: 'zy-open-feishu-doc', url: documentUrl }, sender)).ok, true);
+  assert.equal(opened[0].url, documentUrl);
+  assert((await chrome.runtime.__send({ kind: 'zy-open-feishu-doc', url: 'https://evil.example/docx/a' }, sender)).error);
+  assert.equal(opened.length, 1);
+});
+
+test('原页面关闭或无法接收进度时，后台仍会完成并记录文档链接', async () => {
+  localValues['zhiye.feishu'] = config;
+  const realSend = chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage = async (tab, message) => {
+    if (tab === 80) throw new Error('tab closed');
+    return realSend(tab, message);
+  };
+  try {
+    const sender = {
+      id: 'demo',
+      url: other.url,
+      tab: { id: 80, url: other.url },
+    };
+    const start = connected.length;
+    const saving = chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note: other }, sender);
+    await waitFor(() => connected.length > start);
+    const port = connected.at(-1);
+    port.onMessage.fire({ kind: 'progress', message: '正在写入正文…' });
+    port.onMessage.fire({ kind: 'done', url: 'https://www.feishu.cn/docx/closedTab123' });
+    const result = await saving;
+    assert.equal(result.kind, 'done');
+    assert.equal(result.url, 'https://www.feishu.cn/docx/closedTab123');
+    const state = await chrome.runtime.__send({ kind: 'zy-feishu-inline-state' }, sender);
+    assert.equal(state.state.url, result.url);
+  } finally {
+    chrome.tabs.sendMessage = realSend;
+  }
+});
+
+test('多图保存会并行预取后续原图，限制并发并复用已下载结果', async (t) => {
+  const { assistant } = await import('../x-notes/feishu.js');
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const sources = [1, 2, 3, 4].map((n) => 'https://pbs.twimg.com/media/parallel' + n + '.jpg');
+  const parallelNote = {
+    id: '130',
+    url: 'https://x.com/a/status/130',
+    blocks: sources.map((src) => ({ type: 'image', src })),
+  };
+  const started = [],
+    gates = [];
+  let active = 0,
+    peak = 0;
+  globalThis.fetch = async (url) => {
+    started.push(String(url));
+    active++;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => gates.push(resolve));
+    active--;
+    return new Response(Uint8Array.from([255, 216, 255, 224]), {
+      status: 200,
+      headers: { 'content-type': 'image/jpeg', 'content-length': '4' },
+    });
+  };
+  const start = connected.length;
+  const pending = assistant({
+    kind: 'save',
+    folder: config.folder,
+    account: config.account,
+    note: parallelNote,
+    previousUrl: '',
+  });
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  port.onMessage.fire({ kind: 'image', index: 0 });
+  await tick();
+  assert.equal(started.length, 3, '第一张请求后应预取当前和后续两张原图');
+  assert.equal(peak, 3);
+  for (const release of gates.splice(0)) release();
+  await waitFor(() => port.posted.some((message) => message.kind === 'photo'));
+  await waitFor(() => started.length === 4);
+  assert.equal(peak, 3, '交付第一张后才继续下一张，避免无限并发');
+  port.onMessage.fire({ kind: 'image', index: 1 });
+  await waitFor(() => port.posted.filter((message) => message.kind === 'photo').length === 2);
+  assert.equal(started.length, 4, '已预取的原图不能重复下载');
+  for (const release of gates.splice(0)) release();
+  port.onMessage.fire({ kind: 'image', index: 2 });
+  await waitFor(() => port.posted.filter((message) => message.kind === 'photo').length === 3);
+  port.onMessage.fire({ kind: 'image', index: 3 });
+  await waitFor(() => port.posted.filter((message) => message.kind === 'photo').length === 4);
+  port.onMessage.fire({ kind: 'done', url: documentUrl });
+  const result = await pending;
+  assert.equal(result.kind, 'done');
+  assert.equal(port.posted.filter((message) => message.kind === 'photo').length, 4);
+  assert(port.posted.filter((message) => message.kind === 'photo').every((message) => message.media?.ext === 'jpg'));
+});
+
+test('断开本机助手会取消尚未交付的原图预取且不产生未处理拒绝', async (t) => {
+  const { assistant } = await import('../x-notes/feishu.js');
+  const previousFetch = globalThis.fetch;
+  const unhandled = [];
+  const onUnhandled = (error) => unhandled.push(error);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+    process.off('unhandledRejection', onUnhandled);
+  });
+  let aborts = 0;
+  globalThis.fetch = (url, options) =>
+    new Promise((resolve, reject) => {
+      options.signal.addEventListener(
+        'abort',
+        () => {
+          aborts++;
+          reject(new DOMException('Aborted', 'AbortError'));
+        },
+        { once: true }
+      );
+    });
+  const start = connected.length;
+  const pending = assistant({
+    kind: 'save',
+    folder: config.folder,
+    account: config.account,
+    note: {
+      id: '131',
+      url: 'https://x.com/a/status/131',
+      blocks: [1, 2, 3].map((n) => ({ type: 'image', src: 'https://pbs.twimg.com/media/abort' + n + '.jpg' })),
+    },
+    previousUrl: '',
+  });
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  port.onMessage.fire({ kind: 'image', index: 0 });
+  await tick();
+  assert.equal(aborts, 0);
+  port.onDisconnect.fire();
+  const result = await pending;
+  await tick();
+  assert.equal(result.kind, 'error');
+  assert.equal(aborts, 3);
+  assert.deepEqual(unhandled, []);
 });

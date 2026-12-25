@@ -3,8 +3,28 @@
   const buttons = new WeakMap();
   const controls = new Map();
   const badge = '下载视频';
+  const feishuBadge = '推送到飞书';
   const svgNS = 'http://www.w3.org/2000/svg';
+  const platform = navigator.userAgentData?.platform || navigator.platform || '';
+  const canUseFeishu = platform
+    ? /^Mac/i.test(platform)
+    : /Macintosh|Mac OS X|darwin/i.test(navigator.userAgent || '');
   const noPosts = () => /^\/(?:messages|i\/chat)(?:\/|$)/.test(location.pathname);
+  let feishu = null;
+  let pollTimer = 0;
+  let recognized = null;
+  let slot;
+  let scheduled = false;
+  let lastURL = '';
+
+  function postId(value) {
+    try {
+      return new URL(value, location.href).pathname.match(/\/(?:status(?:es)?|article)\/(\d+)/)?.[1] || '';
+    } catch {
+      return '';
+    }
+  }
+
   function create(box, parent, number) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -36,6 +56,187 @@
       box.after(btn);
     } else parent.append(btn);
   }
+
+  function createFeishu(note, row) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.dataset.zyXFeishu = '';
+    btn.title = '将当前 X 主帖和图片保存到已配置的飞书文件夹';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(svgNS, 'path');
+    path.setAttribute('d', 'M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5');
+    svg.append(path);
+    const label = document.createElement('span');
+    label.setAttribute('aria-live', 'polite');
+    label.textContent = feishuBadge;
+    btn.append(svg, label);
+    feishu = { btn, label, id: note.id, url: note.url, row, busy: false, finished: false, state: null, version: 0 };
+    slot.append(btn);
+    refreshFeishuState();
+  }
+
+  function stopPolling() {
+    clearTimeout(pollTimer);
+    pollTimer = 0;
+  }
+
+  function closeFeishu() {
+    stopPolling();
+    feishu?.btn.remove();
+    feishu = null;
+  }
+
+  function progressLabel(message) {
+    const count = String(message || '').match(/(?:读取原图|上传飞书)\D*(\d+)\s*\/\s*(\d+)/);
+    if (count) return '正在推送 ' + count[1] + '/' + count[2];
+    if (/核对/.test(message)) return '正在核对同名文档';
+    if (/正文|续存|写入/.test(message)) return '正在写入飞书';
+    if (/连接/.test(message)) return '正在连接飞书';
+    return '正在推送到飞书';
+  }
+
+  function renderFeishu(state, fresh = false) {
+    if (!feishu) return;
+    const { btn, label } = feishu;
+    const kind = state?.kind;
+    let text = feishuBadge;
+    let title = '将当前 X 主帖和图片保存到已配置的飞书文件夹';
+    let mode = '';
+    if (kind === 'setup' || kind === 'settings' || state?.settings) {
+      text = '配置飞书';
+      title = state.message || '请先选择要保存到的飞书云空间文件夹';
+    } else if (kind === 'progress') {
+      text = progressLabel(state.message);
+      title = state.message || '正在后台保存，关闭本页也会继续';
+      mode = 'busy';
+    } else if (kind === 'done' && state.url) {
+      const missing = Number(state.missing) || 0;
+      if (missing) {
+        text = '已保存（缺 ' + missing + ' 图）';
+        title = '已保存，但 ' + missing + ' 张图片改为原图链接。点击打开飞书文档';
+      } else if (state.reused || !fresh) {
+        text = '查看飞书文档';
+        title = '点击打开已保存的飞书文档';
+      } else {
+        text = '已保存到飞书';
+        title = '点击打开飞书文档';
+      }
+      mode = 'ok';
+    } else if (kind === 'error') {
+      text = '重新推送';
+      title = state.message || '推送未完成，请重试';
+      if (state.url) title += '。重试会先核对并复用上次创建的文档。';
+      mode = 'error';
+    }
+    feishu.state = state;
+    feishu.version++;
+    btn.disabled = !!feishu.busy || kind === 'progress';
+    if (kind === 'progress') btn.setAttribute('aria-busy', 'true');
+    else btn.removeAttribute('aria-busy');
+    if (mode) btn.dataset.state = mode;
+    else delete btn.dataset.state;
+    label.textContent = text;
+    btn.title = title;
+    stopPolling();
+    if (kind === 'progress' && !feishu.busy) {
+      pollTimer = setTimeout(() => {
+        pollTimer = 0;
+        refreshFeishuState();
+      }, 1800);
+    }
+  }
+
+  async function refreshFeishuState() {
+    const current = feishu;
+    if (!current) return;
+    const version = current.version;
+    try {
+      const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-inline-state' });
+      if (current !== feishu || current.busy || current.finished || current.version !== version) return;
+      if (result?.configured === false) renderFeishu({ kind: 'setup' });
+      else renderFeishu(result?.state || null);
+    } catch {
+      if (current !== feishu || current.busy || current.finished || current.version !== version) return;
+      if (!current.state) renderFeishu({ kind: 'error', message: '读取不到飞书配置，请刷新原帖后重试。' });
+      else if (current.state.kind === 'progress') {
+        pollTimer = setTimeout(() => {
+          pollTimer = 0;
+          refreshFeishuState();
+        }, 2500);
+      }
+    }
+  }
+
+  function readDetailNote(detail, fresh = false) {
+    const href = location.href;
+    if (!fresh && recognized?.root === detail.root && recognized.href === href) return recognized.note;
+    let note = null;
+    try {
+      note =
+        ZhiyeCapture.readPage().find(
+          (item) => String(item.id) === String(detail.id) && postId(item.url) === String(detail.id)
+        ) || null;
+    } catch {
+      // X may replace the detail DOM while navigating.
+    }
+    recognized = note ? { root: detail.root, href, note } : null;
+    return note;
+  }
+
+  async function activateFeishu() {
+    if (!feishu || feishu.busy) return;
+    const current = feishu;
+    if (current.state?.kind === 'done' && current.state.url) {
+      try {
+        const result = await chrome.runtime.sendMessage({ kind: 'zy-open-feishu-doc', url: current.state.url });
+        if (result?.error && current === feishu) current.btn.title = result.error;
+      } catch {
+        if (current === feishu) current.btn.title = '无法打开飞书文档，请检查浏览器标签页设置';
+      }
+      return;
+    }
+    if (current.state?.kind === 'setup' || current.state?.kind === 'settings' || current.state?.settings) {
+      current.busy = true;
+      renderFeishu(current.state, true);
+      try {
+        const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-open-settings' });
+        if (result?.error && current === feishu) current.btn.title = result.error;
+      } catch {
+        if (current === feishu) current.btn.title = '无法打开飞书设置，请刷新原帖后重试';
+      } finally {
+        if (current === feishu) {
+          current.busy = false;
+          renderFeishu(current.state, true);
+        }
+      }
+      return;
+    }
+    const detail = noPosts() ? null : detailPlacement();
+    const note = detail ? readDetailNote(detail, true) : null;
+    if (!note) {
+      renderFeishu({ kind: 'error', message: '原帖尚未加载完整，请展开后重试。' }, true);
+      return;
+    }
+    current.busy = true;
+    current.finished = false;
+    renderFeishu({ kind: 'progress', message: '正在连接飞书…' });
+    try {
+      const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-inline-save', note });
+      if (current !== feishu) return;
+      current.finished = true;
+      current.busy = false;
+      renderFeishu(result || { kind: 'error', message: '后台没有返回保存结果。' }, true);
+    } catch {
+      if (current === feishu) {
+        current.finished = true;
+        current.busy = false;
+        renderFeishu({ kind: 'error', message: '连接后台失败，请刷新原帖后重试。' }, true);
+      }
+    }
+  }
+
   async function activate(btn, control) {
     if (btn.disabled || noPosts()) return;
     const { box, label } = control;
@@ -47,7 +248,12 @@
         label.textContent = '正在查找…';
         const reply = await chrome.runtime.sendMessage({ kind: 'zy-lookup', id: stream.id });
         const live = resolveButton(box);
-        if (!box.isConnected || live?.id !== stream.id || live.index !== stream.index || live.poster !== stream.poster) {
+        if (
+          !box.isConnected ||
+          live?.id !== stream.id ||
+          live.index !== stream.index ||
+          live.poster !== stream.poster
+        ) {
           label.textContent = '请重新点击';
           return;
         }
@@ -59,8 +265,12 @@
         return;
       }
       const result = await chrome.runtime.sendMessage({
-        kind: 'zy-download', url: stream.options[0].url, id: stream.id, index: stream.index,
-        title: stream.options.find((option) => option.title)?.title || stream.suggestedTitle, count: stream.count,
+        kind: 'zy-download',
+        url: stream.options[0].url,
+        id: stream.id,
+        index: stream.index,
+        title: stream.options.find((option) => option.title)?.title || stream.suggestedTitle,
+        count: stream.count,
       });
       if (!Number.isInteger(result?.id)) throw new Error(result?.error);
       ok = true;
@@ -71,31 +281,45 @@
       btn.title = '下载未启动，请刷新原帖并检查浏览器下载设置';
     } finally {
       btn.dataset.state = ok ? 'ok' : 'error';
-      setTimeout(() => {
-        btn.disabled = false;
-        delete btn.dataset.state;
-        label.textContent = badge;
-        btn.title = control.title;
-      }, ok ? 2000 : 3800);
+      setTimeout(
+        () => {
+          btn.disabled = false;
+          delete btn.dataset.state;
+          label.textContent = badge;
+          btn.title = control.title;
+        },
+        ok ? 2000 : 3800
+      );
     }
   }
-  // Only user gestures on controls owned by this isolated script can initiate a download.
+
+  // Only user gestures on controls owned by this isolated script can initiate work.
   for (const kind of ['click', 'pointerdown', 'mousedown', 'dblclick', 'keydown', 'keyup']) {
-    document.addEventListener(kind, (event) => {
-      const btn = event.target.closest?.('[data-zy-x-download]');
-      const control = buttons.get(btn);
-      if (!control || !event.isTrusted) return;
-      if (kind.startsWith('key') && !['Enter', ' '].includes(event.key)) return;
-      event.stopPropagation();
-      if (kind === 'click') {
+    document.addEventListener(
+      kind,
+      (event) => {
+        const download = event.target.closest?.('[data-zy-x-download]');
+        const push = event.target.closest?.('[data-zy-x-feishu]');
+        const control = download ? buttons.get(download) : null;
+        if ((!control || !event.isTrusted) && !(push && feishu?.btn === push && event.isTrusted)) return;
+        if (kind.startsWith('key') && !['Enter', ' '].includes(event.key)) return;
+        event.stopPropagation();
+        if (kind !== 'click') return;
         event.preventDefault();
-        activate(btn, control);
-      }
-    }, true);
+        if (push && feishu?.btn === push) activateFeishu();
+        else if (control) activate(download, control);
+      },
+      true
+    );
   }
-  let scheduled = false;
-  let lastURL = '';
-  let slot;
+
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (message?.kind !== 'zy-feishu-state' || sender?.id !== chrome.runtime.id || !feishu) return;
+    if (String(message.id) !== String(feishu.id)) return;
+    if (message.state?.kind === 'progress' && (feishu.finished || feishu.state?.kind === 'done')) return;
+    renderFeishu(message.state);
+  });
+
   function sync() {
     scheduled = false;
     const visible = new Set();
@@ -108,19 +332,23 @@
         visible.add(box);
       }
     }
-    lastURL = location.href;
-    const detail = visible.size ? detailPlacement() : null;
-    if (slot && slot.parentElement !== detail?.row) {
+    const detail = noPosts() ? null : detailPlacement();
+    const note = detail && canUseFeishu ? readDetailNote(detail) : null;
+    const inlinePlayers = detail && [...visible].some((box) => detail.players.includes(box));
+    const needSlot = !!(detail && (note || inlinePlayers));
+    if (slot && (!needSlot || slot.parentElement !== detail?.row)) {
       slot.remove();
       slot = null;
+      closeFeishu();
     }
-    if (detail && !slot) {
+    if (detail && needSlot && !slot) {
       slot = document.createElement('span');
       slot.dataset.zyXSlot = '';
       detail.row.append(slot);
     }
-    const parent = (box) => detail?.players.includes(box) ? slot : box.matches('video,img') ? box.parentElement : box;
-    const number = (box) => parent(box) === slot && detail.players.length > 1 ? detail.players.indexOf(box) + 1 : 0;
+    lastURL = location.href;
+    const parent = (box) => (detail?.players.includes(box) ? slot : box.matches('video,img') ? box.parentElement : box);
+    const number = (box) => (parent(box) === slot && detail.players.length > 1 ? detail.players.indexOf(box) + 1 : 0);
     for (const [box, btn] of controls) {
       if (!visible.has(box) || btn.parentElement !== parent(box) || buttons.get(btn).number !== number(box)) {
         controls.delete(box);
@@ -130,27 +358,59 @@
       }
     }
     for (const box of visible) if (!controls.has(box)) create(box, parent(box), number(box));
+    if (detail && note && slot) {
+      if (feishu && (feishu.id !== note.id || feishu.url !== note.url || feishu.row !== detail.row)) closeFeishu();
+      if (!feishu) createFeishu(note, detail.row);
+      if (feishu.btn.parentElement !== slot || feishu.btn.nextElementSibling) slot.append(feishu.btn);
+    } else if (feishu) {
+      closeFeishu();
+    }
   }
+
   function schedule() {
     if (scheduled) return;
     scheduled = true;
     requestAnimationFrame(sync);
   }
+
   const watch = new MutationObserver((changes) => {
-    if (lastURL !== location.href) { schedule(); return; }
-    const targets = PLAYER + ',[data-zy-x-download],time,a[href*="/status/"]';
+    if (lastURL !== location.href) {
+      schedule();
+      return;
+    }
+    const targets =
+      PLAYER +
+      ',[data-zy-x-download],[data-zy-x-feishu],time,a[href*="/status/"],' +
+      '[data-testid="tweetText"],[data-testid="twitterArticleRichTextView"],.x-article-body';
     for (const change of changes) {
-      if (change.type === 'attributes' || [...change.addedNodes, ...change.removedNodes].some((node) =>
-        node.nodeType === 1 && (node.matches(targets) || node.querySelector(targets)))) {
+      if (
+        change.type === 'attributes' ||
+        (change.target?.nodeType === 1 && change.target.matches?.(targets)) ||
+        [...change.addedNodes, ...change.removedNodes].some(
+          (node) => node.nodeType === 1 && (node.matches(targets) || node.querySelector(targets))
+        )
+      ) {
         schedule();
         break;
       }
     }
   });
-  const observe = () => watch.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-testid'] });
-  window.addEventListener('pagehide', () => watch.disconnect());
+  const observe = () =>
+    watch.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['data-testid'],
+    });
+  window.addEventListener('pagehide', () => {
+    stopPolling();
+    watch.disconnect();
+  });
   window.addEventListener('popstate', schedule);
-  window.addEventListener('pageshow', () => { observe(); schedule(); });
+  window.addEventListener('pageshow', () => {
+    observe();
+    schedule();
+  });
   observe();
   sync();
 })();

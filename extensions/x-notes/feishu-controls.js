@@ -1,14 +1,14 @@
 import { assistant, jobKey, docLink } from './feishu.js';
 import { feishuFolder } from './feishu-folder.js';
+import { cleanFeishuConfig, feishuSetting as setting, readFeishuConfig, storeFeishuConfig } from './feishu-settings.js';
 
-const setting = 'zhiye.feishu';
 const get = (id) => document.getElementById('feishu' + id);
 
 export function feishuControls() {
   const platform = window.navigator.userAgentData?.platform || window.navigator.platform;
   if (platform && !platform.startsWith('Mac') && platform !== 'macOS') {
     document.querySelector('.feishu-row').hidden = document.getElementById('emptyFeishu').hidden = true;
-    return { show() {} };
+    return { show() {}, settings() {} };
   }
   const button = get(''),
     dialog = get('Dialog'),
@@ -24,9 +24,23 @@ export function feishuControls() {
     key,
     revision = 0;
   try {
-    config = JSON.parse(window.localStorage.getItem(setting) || 'null');
+    config = cleanFeishuConfig(JSON.parse(window.localStorage.getItem(setting) || 'null'));
   } catch {
     status.textContent = '无法读取飞书设置，请检查浏览器存储权限。';
+  }
+  if (config) {
+    storeFeishuConfig(config).catch(() => {});
+  } else {
+    readFeishuConfig().then((shared) => {
+      if (config || !shared) return;
+      config = shared;
+      try {
+        window.localStorage.setItem(setting, JSON.stringify(shared));
+      } catch {
+        // Shared storage remains available even if the page cache cannot be written.
+      }
+      if (note) show(note);
+    });
   }
 
   function render(state) {
@@ -78,11 +92,27 @@ export function feishuControls() {
     if (area === 'session' && key && changes[key]) {
       revision++;
       render(changes[key].newValue);
+    } else if (area === 'local' && changes[setting]) {
+      const next = cleanFeishuConfig(changes[setting].newValue);
+      if (JSON.stringify(next) === JSON.stringify(config)) return;
+      config = next;
+      try {
+        if (next) window.localStorage.setItem(setting, JSON.stringify(next));
+        else window.localStorage.removeItem(setting);
+      } catch {
+        // The shared setting still updates this already-open page.
+      }
+      if (note) show(note);
     }
   });
   window.addEventListener('storage', (event) => {
     if (event.key !== setting) return;
-    config = JSON.parse(event.newValue || 'null');
+    try {
+      config = cleanFeishuConfig(JSON.parse(event.newValue || 'null'));
+    } catch {
+      config = null;
+    }
+    storeFeishuConfig(config).catch(() => {});
     show(note);
   });
 
@@ -123,16 +153,27 @@ export function feishuControls() {
       login.textContent = '确认登录';
     } else connect('login');
   };
-  function configure(next) {
-    try {
-      if (next) window.localStorage.setItem(setting, JSON.stringify(next));
-      else window.localStorage.removeItem(setting);
-      config = next;
-      dialog.close();
-      show(note);
-    } catch {
-      error.textContent = '设置未保存，请检查浏览器本地存储权限。';
+  async function configure(next) {
+    const clean = next ? cleanFeishuConfig(next) : null;
+    if (next && !clean) {
+      error.textContent = '飞书设置无效，请重新选择文件夹。';
+      return;
     }
+    try {
+      await storeFeishuConfig(clean);
+    } catch {
+      error.textContent = '设置未同步到后台，请检查浏览器存储权限后重试。';
+      return;
+    }
+    try {
+      if (clean) window.localStorage.setItem(setting, JSON.stringify(clean));
+      else window.localStorage.removeItem(setting);
+    } catch {
+      // Shared storage remains authoritative for background saves.
+    }
+    config = clean;
+    dialog.close();
+    show(note);
   }
   get('Forget').onclick = () => configure(null);
   confirm.onclick = () => {
@@ -166,5 +207,5 @@ export function feishuControls() {
       if (target === key) render({ kind: 'error', message: '连接中断，请先检查飞书文件夹。' });
     }
   };
-  return { show };
+  return { show, settings };
 }

@@ -61,7 +61,7 @@ async function insertImage(run, id, media, sleep) {
   }
 }
 
-export async function saveNote(request, run, readImage, report, sleep = wait, access) {
+export async function saveNote(request, run, readImage, report, sleep = wait, access, now = Date.now) {
   const folder = feishuFolder(request.folder);
   if (!folder) throw new Error('请先设置飞书文件夹');
   const note = normalize({ ...request.note, timeLabel: request.note?.time || request.note?.timeLabel });
@@ -77,6 +77,30 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
   const matches = access ? await matchingNotes(call, folder, access.owner, expected) : [];
   const previous = matches.find((d) => !d.fallback);
   const start = previous?.length || 0;
+  const recentEdits = [];
+  // Feishu allows three document edits per rolling second. A text batch is one
+  // edit; +media-insert creates and binds two blocks, so reserve two edits.
+  async function pace(cost) {
+    for (;;) {
+      const time = now();
+      while (recentEdits.length && time - recentEdits[0].at >= 1000) recentEdits.shift();
+      const used = recentEdits.reduce((sum, edit) => sum + edit.cost, 0);
+      if (used + cost <= 3) {
+        recentEdits.push({ at: time, cost });
+        return;
+      }
+      let excess = used + cost - 3,
+        releaseAt = time;
+      for (const edit of recentEdits) {
+        excess -= edit.cost;
+        if (excess <= 0) {
+          releaseAt = edit.at + 1000;
+          break;
+        }
+      }
+      await sleep(Math.max(1, releaseAt - time));
+    }
+  }
   let url,
     missing = 0;
   try {
@@ -90,6 +114,7 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
       if (!batch.length) return;
       const args = api(docPath + '/' + id + '/blocks/' + id + '/children', { index: -1, children: batch });
       args.push('--params', JSON.stringify({ client_token: randomUUID(), document_revision_id: -1 }));
+      await pace(1);
       await execute(run, args, sleep);
       batch = [];
       size = 0;
@@ -104,12 +129,12 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
         const index = imageIndex++;
         report({ url, message: '正在读取原图 ' + imageIndex + ' / ' + images.length + '…' });
         const media = await readImage(index);
-        if (media) report({ url, message: '正在上传飞书 ' + imageIndex + ' / ' + images.length + '…' });
+        if (media) {
+          report({ url, message: '正在上传飞书 ' + imageIndex + ' / ' + images.length + '…' });
+          await pace(2);
+        }
         try {
-          if (await insertImage(run, id, media, sleep)) {
-            await sleep(720);
-            continue;
-          }
+          if (await insertImage(run, id, media, sleep)) continue;
         } catch {
           // Never lose the rest of the article on a single image failure.
           await sleep(720);

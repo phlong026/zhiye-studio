@@ -17,7 +17,7 @@ async function photo(src, signal) {
       }
       return { data: encoded, ext };
     } catch {
-      signal.throwIfAborted();
+      if (signal.aborted) return null;
     } // Try the preview image before retaining its link.
   }
   return null;
@@ -32,12 +32,32 @@ export function assistant(request, progress = () => {}) {
       stopped = false;
     const controller = new AbortController();
     const images = request.note?.blocks.filter((b) => b.type === 'image') || [];
+    const photos = new Map();
+    const photoWindow = 3;
+    let photoStarted = false,
+      nextPhoto = 0;
+    function getPhoto(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= images.length) return Promise.resolve(null);
+      if (!photos.has(index)) photos.set(index, photo(images[index].src, controller.signal));
+      return photos.get(index);
+    }
+    // Download a small look-ahead window while the native helper uploads the current image.
+    function prefetchAround(index) {
+      if (!photoStarted) {
+        photoStarted = true;
+        nextPhoto = index;
+      }
+      const end = Math.min(images.length, index + photoWindow);
+      for (let i = Math.max(nextPhoto, index); i < end; i++) getPhoto(i);
+      nextPhoto = Math.max(nextPhoto, end);
+    }
     function finish(result) {
       if (stopped) return;
       stopped = true;
       clearTimeout(timer);
       controller.abort();
       port?.disconnect();
+      photos.clear();
       resolve(result);
     }
     function fail() {
@@ -75,10 +95,14 @@ export function assistant(request, progress = () => {}) {
               return fail();
             await chrome.tabs.create({ url: auth.href });
           } else if (msg.kind === 'image' && request.kind === 'save') {
-            const src = images[msg.index]?.src;
-            if (!src) return fail();
-            const media = await photo(src, controller.signal);
-            if (!stopped) port.postMessage({ kind: 'photo', media });
+            const index = Number(msg.index);
+            if (!Number.isInteger(index) || !images[index]) return fail();
+            prefetchAround(index);
+            const media = await getPhoto(index);
+            if (stopped) return;
+            port.postMessage({ kind: 'photo', media });
+            photos.delete(index);
+            prefetchAround(index + 1);
           } else if (msg.kind === 'progress') {
             url = docLink(msg.url) || url;
             progress({ kind: 'progress', message: msg.message, url });
@@ -111,7 +135,7 @@ export function assistant(request, progress = () => {}) {
 }
 
 const active = new Map();
-export function saveToFeishu({ note, config }) {
+export function saveToFeishu({ note, config }, onState = () => {}) {
   if (
     !config?.account ||
     !config.folder ||
@@ -123,7 +147,21 @@ export function saveToFeishu({ note, config }) {
     return Promise.resolve({ kind: 'error', message: '请重新读取原帖并确认飞书设置。' });
   }
   const key = jobKey(config, note);
-  if (active.has(key)) return active.get(key);
+  if (active.has(key)) {
+    const task = active.get(key);
+    task.listeners.add(onState);
+    return task.promise;
+  }
+  const task = { listeners: new Set([onState]) };
+  const notify = (state) => {
+    for (const listener of task.listeners) {
+      try {
+        listener(state);
+      } catch {
+        // A closed tab must not stop the background task or other listeners.
+      }
+    }
+  };
   async function remember(state) {
     try {
       await chrome.storage.session.set({ [key]: state });
@@ -137,8 +175,9 @@ export function saveToFeishu({ note, config }) {
         console.warn('知页无法清除旧的飞书任务状态');
       }
     }
+    notify(state);
   }
-  const task = (async () => {
+  task.promise = (async () => {
     const prior = (await chrome.storage.session.get(key))[key];
     const previousUrl = docLink(prior?.url);
     await remember({ kind: 'progress', message: '正在连接飞书…', url: previousUrl });
@@ -150,5 +189,5 @@ export function saveToFeishu({ note, config }) {
     return result;
   })().finally(() => active.delete(key));
   active.set(key, task);
-  return task;
+  return task.promise;
 }

@@ -119,7 +119,7 @@
         (a.pathname.includes('/analytics') || views.test(text(a)) || /\d/.test(text(a))));
       if (second || views.test(text(row))) {
         const players = boxes(root);
-        return players.length && players.length <= 4 ? { row, players } : null;
+        return { row, players: players.length <= 4 ? players : [], root, id };
       }
     }
     return null;

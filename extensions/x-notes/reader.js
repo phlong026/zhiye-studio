@@ -14,6 +14,7 @@ const selections = new Map();
 let notes = [];
 let note;
 let packing;
+let openSettings = new URLSearchParams(location.search).has('settings');
 const feishu = feishuControls();
 
 function status(message, problem = false) {
@@ -179,7 +180,13 @@ async function read() {
       get('help').textContent = '在原帖加载完成后点击浏览器工具栏的知页图标。刚安装扩展时，请先刷新已打开的 X 页面。';
       get('openX').hidden = false;
     }
-  } finally { get('refresh').disabled = false; }
+  } finally {
+    get('refresh').disabled = false;
+    if (openSettings) {
+      openSettings = false;
+      feishu.settings();
+    }
+  }
 }
 function progress({ label, current, count, loaded, size }) {
   const meter = get('progress').querySelector('progress');

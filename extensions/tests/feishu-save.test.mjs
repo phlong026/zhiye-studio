@@ -13,6 +13,18 @@ const note = { title: '采集样例', url, time: '2026年12月12日', blocks: [p
 const request = { note, folder };
 const jpg = Buffer.from([255, 216, 255, 224]).toString('base64');
 const noWait = async () => {};
+function virtualClock() {
+  let time = 0;
+  const waits = [];
+  return {
+    waits,
+    now: () => time,
+    sleep: async (milliseconds) => {
+      waits.push(milliseconds);
+      time += milliseconds;
+    },
+  };
+}
 const created = { code: 0, data: { document: { document_id: 'Doc98765432' } } };
 const payload = (args) => JSON.parse(args[args.indexOf('--data') + 1]);
 
@@ -58,6 +70,7 @@ test('在个人指定文件夹建一篇文档，图文有序，临时图片立�
     }
     return { code: 0 };
   }
+  const clock = virtualClock();
   const result = await saveNote(
     request,
     run,
@@ -66,7 +79,9 @@ test('在个人指定文件夹建一篇文档，图文有序，临时图片立�
       return { data: jpg, ext: 'jpg' };
     },
     (s) => states.push(s),
-    noWait
+    clock.sleep,
+    undefined,
+    clock.now
   );
   assert.match(result.url, /\/docx\/Doc98765432$/);
   assert.equal(result.missing, 0);
@@ -86,12 +101,15 @@ test('图片获取或上传失败，原位保留链接，后文不丢失', async
       rows.push(...payload(args).children);
       return { code: 0 };
     };
+    const clock = virtualClock();
     const r = await saveNote(
       request,
       run,
       async () => media,
       () => {},
-      noWait
+      clock.sleep,
+      undefined,
+      clock.now
     );
     assert.equal(r.missing, 1);
     assert.equal(rows.length, 4);
@@ -161,12 +179,15 @@ test('不因 CLI 含糊的回包把空文档当成已保存，不在图片上传
     }
     return { code: 0 };
   };
+  const clock = virtualClock();
   const result = await saveNote(
     request,
     throttled,
     async () => ({ ext: 'jpg', data: jpg }),
     () => {},
-    noWait
+    clock.sleep,
+    undefined,
+    clock.now
   );
   assert.equal(inserted, 1);
   assert.equal(result.missing, 1);
@@ -200,4 +221,74 @@ test('令牌失效、文件夹无权、目录繁忙与网络异常分别处理�
   const done = await saveNote({ folder, note: { url, blocks: [p('测试')] } }, busy, null, () => {}, noWait);
   assert.match(done.url, /Doc98765432/);
   assert.equal(count, 2);
+});
+
+test('图片上传成功后不额外等待固定间隔，仍保留正文分批间的节流', async () => {
+  const clock = virtualClock();
+  const run = async (args) => {
+    if (args[2]?.endsWith('/documents')) return created;
+    return { code: 0 };
+  };
+  const result = await saveNote(
+    request,
+    run,
+    async () => ({ ext: 'jpg', data: jpg }),
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 0);
+  assert(!clock.waits.includes(720));
+  assert(clock.waits.includes(370));
+});
+
+test('相邻两张图片按至少一秒的写入启动间隔节流', async () => {
+  const clock = virtualClock();
+  const run = async (args) => {
+    if (args[2]?.endsWith('/documents')) return created;
+    return { code: 0 };
+  };
+  const result = await saveNote(
+    { folder, note: { ...note, blocks: [image, { ...image, src: image.src + '?second=1' }] } },
+    run,
+    async () => ({ ext: 'jpg', data: jpg }),
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 0);
+  assert(clock.waits.some((milliseconds) => milliseconds >= 900 && milliseconds <= 1000));
+  assert(!clock.waits.includes(720));
+});
+
+test('正文与图片共用滚动一秒最多三次编辑的预算', async () => {
+  const clock = virtualClock();
+  const edits = [];
+  const run = async (args) => {
+    if (args[2]?.endsWith('/documents')) return created;
+    if (args[0] === 'docs' && args[1] === '+media-insert') edits.push({ at: clock.now(), cost: 2 });
+    else if (payload(args).children) edits.push({ at: clock.now(), cost: 1 });
+    return { code: 0 };
+  };
+  const result = await saveNote(
+    request,
+    run,
+    async () => ({ ext: 'jpg', data: jpg }),
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 0);
+  assert.deepEqual(edits, [
+    { at: 0, cost: 1 },
+    { at: 370, cost: 2 },
+    { at: 1000, cost: 1 },
+  ]);
+  for (const start of edits) {
+    const used = edits.filter((edit) => edit.at >= start.at && edit.at < start.at + 1000);
+    assert(used.reduce((sum, edit) => sum + edit.cost, 0) <= 3);
+  }
 });

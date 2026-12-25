@@ -20,27 +20,63 @@ const media = (id) => ({
 const payload = { data: { tweet: { rest_id: '123', legacy: { extended_entities: { media: [media(41), media(42)] } } } } };
 const graphql = 'https://x.com/i/api/graphql/hash/TweetDetail?features=1';
 const buttons = '[data-zy-x-download]';
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const stats = (id = '123', views = '7,295 Views') =>
+  '<div class="stats"><a href="/writer/status/' + id + '"><time datetime="2026-12-24T21:00:00Z">9:00 PM</time></a>' +
+  '<span>·</span><a href="/writer/status/' + id + '/analytics">' + views + '</a></div>';
 
-async function page(t, body, path = '/writer/status/123', data = payload) {
+async function page(t, body, path = '/writer/status/123', data = payload, sendMessage, setup) {
   const dom = new JSDOM('<main>' + body + '</main>', { url: 'https://x.com' + path, runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
   t.after(() => { w.dispatchEvent(new w.Event('pagehide')); w.close(); });
+  setup?.(w);
   const messages = [];
-  w.chrome = { runtime: { id: 'test', onMessage: { addListener(fn) { w.handler = fn; } }, sendMessage(message) { messages.push(message); return Promise.resolve({ id: 1 }); } } };
+  const handlers = [];
+  const gestures = {};
+  const add = w.document.addEventListener.bind(w.document);
+  w.document.addEventListener = (type, fn, ...args) => {
+    if (gestures[type]) gestures[type].push(fn);
+    else gestures[type] = [fn];
+    return add(type, fn, ...args);
+  };
+  w.chrome = {
+    runtime: {
+      id: 'test',
+      onMessage: { addListener(fn) { handlers.push(fn); } },
+      sendMessage(message) {
+        messages.push(message);
+        return sendMessage ? sendMessage(message) : Promise.resolve({ id: 1 });
+      },
+    },
+  };
   w.fetch = async () => Response.json(data);
   w.eval(load('media-index.js'));
   const response = await w.fetch(graphql);
   assert.deepEqual(await response.json(), data, 'X must still be able to consume its own response');
   await new Promise((resolve) => setTimeout(resolve, 12));
   for (const file of ['shared.js', 'capture.js', 'inline.js']) w.eval(load(file));
-  const read = () => {
+  const receive = (message, sender = { id: 'test' }) => {
     let result;
-    w.handler({ kind: 'zy-read' }, { id: 'test' }, (data) => result = data);
+    for (const handler of handlers) {
+      handler(message, sender, (value) => {
+        if (result === undefined) result = value;
+      });
+    }
+    return result;
+  };
+  const read = () => {
+    const result = receive({ kind: 'zy-read' });
     assert(!result.error, result.error);
     return result.notes.map((item) => normalize(item)).filter(Boolean);
   };
   const frame = () => new Promise((done) => w.requestAnimationFrame(() => w.requestAnimationFrame(done)));
-  return { w, doc: w.document, read, frame, messages };
+  const press = (type, target, key = '') => {
+    for (const handler of gestures[type] || [])
+      handler({
+        type, target, key, isTrusted: true, preventDefault() {}, stopPropagation() {},
+      });
+  };
+  return { w, doc: w.document, read, frame, messages, receive, press };
 }
 
 test('选中详情页主帖，多条视频独立匹配，过滤回复、引用、控件和 m3u8', async (t) => {
@@ -153,7 +189,8 @@ test('旧版时间和 analytics 链接加载后移入浏览量一行，多个视
   assert.equal(el.querySelectorAll(buttons).length, 2);
   el.insertAdjacentHTML('beforeend', '<div id="metadata"><a href="/writer/status/123"><time>4:37</time></a><a href="/writer/status/123/analytics">40 Views</a></div>');
   await frame();
-  assert.deepEqual([...el.querySelectorAll('#metadata button')].map((b) => b.getAttribute('aria-label')), ['下载视频 1', '下载视频 2']);
+  assert.deepEqual([...el.querySelectorAll('#metadata ' + buttons)].map((b) => b.getAttribute('aria-label')), ['下载视频 1', '下载视频 2']);
+  assert.equal(el.querySelectorAll('#metadata [data-zy-x-feishu]').length, 1);
   assert.equal(el.querySelectorAll(buttons).length, 2);
 });
 
@@ -200,4 +237,160 @@ test('独立视频的名称和长文标题的先后顺序一致', async (t) => {
   const titles = [...doc.querySelectorAll(buttons)].map((el) => w.ZhiyeCapture.resolveButton(el.parentElement).suggestedTitle);
   assert.deepEqual(titles, ['自建房设计', '施工记录']);
   assert.deepEqual(n.blocks.filter((b) => b.type === 'video').map((b) => Zhiye.videoTitle(n, b)), titles);
+});
+
+test('文字和图文笔记在主帖浏览量右侧显示推送到飞书，推荐内容不会多出按钮', async (t) => {
+  const documentUrl = 'https://www.feishu.cn/docx/inlineDoc123';
+  let state = null;
+  const opens = [];
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state') return { configured: true, state };
+    if (message.kind === 'zy-feishu-inline-save') {
+      assert.equal(message.note.id, '123');
+      state = { kind: 'done', url: documentUrl };
+      return { ...state, missing: 0, reused: false };
+    }
+    if (message.kind === 'zy-open-feishu-doc') {
+      opens.push(message.url);
+      return { ok: true };
+    }
+    return { id: 1 };
+  };
+  const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a><span>@writer</span></div>' +
+    '<div data-testid="tweetText">一篇图文混排笔记</div>' + photo +
+    '<div data-testid="quoteTweet"><article><div data-testid="tweetText">引用内容</div>' + stats('456', '20 Views') + '</article></div>' +
+    stats() +
+    '</article><article><div data-testid="User-Name"><a href="/other">推荐作者</a></div>' +
+    '<div data-testid="tweetText">推荐内容</div>' + stats('124', '30 Views') + '</article>';
+  const { doc, frame, messages, press } = await page(t, html, '/writer/status/123', payload, runtime);
+  await frame();
+  await tick();
+  const push = doc.querySelectorAll('[data-zy-x-feishu]');
+  assert.equal(push.length, 1);
+  assert.equal(push[0].textContent, '推送到飞书');
+  assert.match(push[0].closest('.stats').textContent, /7,295 Views/);
+  assert.equal(push[0].parentElement, push[0].closest('.stats').lastElementChild);
+  assert.equal(push[0].parentElement.lastElementChild, push[0]);
+  press('click', push[0]);
+  await tick();
+  assert.equal(push[0].textContent, '已保存到飞书');
+  const saved = messages.find((message) => message.kind === 'zy-feishu-inline-save');
+  assert.equal(saved.note.url, 'https://x.com/writer/status/123');
+  assert.deepEqual([...saved.note.blocks].map((block) => block.type), ['p', 'image']);
+  press('click', push[0]);
+  await tick();
+  assert.deepEqual(opens, [documentUrl]);
+  assert.equal(messages.filter((message) => message.kind === 'zy-feishu-inline-save').length, 1);
+});
+
+test('X 长文识别正文标题和段落，旧帖已有文档时显示查看入口', async (t) => {
+  const documentUrl = 'https://www.feishu.cn/docx/articleDoc123';
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state')
+      return { configured: true, state: { kind: 'done', url: documentUrl, reused: true } };
+    if (message.kind === 'zy-open-feishu-doc') return { ok: true };
+    return { id: 1 };
+  };
+  const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="twitterArticleReadView"><h1>完整长文标题</h1>' +
+    '<div data-testid="twitterArticleRichTextView"><h2>第一节</h2><p>正文段落</p>' + photo + '</div></div>' +
+    stats('888', '1.2 万 Views') + '</article>';
+  const { doc, frame, press } = await page(t, html, '/writer/status/888', payload, runtime);
+  await frame();
+  await tick();
+  const push = doc.querySelector('[data-zy-x-feishu]');
+  assert(push);
+  assert.equal(push.textContent, '查看飞书文档');
+  press('click', push);
+  await tick();
+  assert.equal(push.title, '点击打开已保存的飞书文档');
+});
+
+test('后台推送进度会直接更新到主帖按钮，完成后保持后台会话状态', async (t) => {
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state') return { configured: true, state: null };
+    return { id: 1 };
+  };
+  const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="tweetText">等待后台保存</div>' + stats() + '</article>';
+  const { doc, frame, receive } = await page(t, html, '/writer/status/123', payload, runtime);
+  await frame();
+  await tick();
+  const push = doc.querySelector('[data-zy-x-feishu]');
+  receive({ kind: 'zy-feishu-state', id: '123', state: { kind: 'progress', message: '正在上传飞书 3 / 8…' } });
+  assert.equal(push.textContent, '正在推送 3/8');
+  assert.equal(push.disabled, true);
+  receive({
+    kind: 'zy-feishu-state',
+    id: '123',
+    state: { kind: 'done', url: 'https://www.feishu.cn/docx/progressDoc123' },
+  });
+  assert.equal(push.textContent, '查看飞书文档');
+  assert.equal(push.disabled, false);
+});
+
+test('未配置飞书时主帖按钮提示配置，后台没有返回时显示重新推送', async (t) => {
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state') return { configured: false, state: null };
+    if (message.kind === 'zy-feishu-open-settings') return { ok: true };
+    return { id: 1 };
+  };
+  const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="tweetText">纯文字笔记</div>' + stats() + '</article>';
+  const { doc, frame, messages, receive, press } = await page(t, html, '/writer/status/123', payload, runtime);
+  await frame();
+  await tick();
+  const push = doc.querySelector('[data-zy-x-feishu]');
+  assert.equal(push.textContent, '配置飞书');
+  press('click', push);
+  await tick();
+  assert(messages.some((message) => message.kind === 'zy-feishu-open-settings'));
+  assert.equal(push.textContent, '配置飞书');
+  receive({
+    kind: 'zy-feishu-state',
+    id: '123',
+    state: { kind: 'error', message: '连接中断', url: 'https://www.feishu.cn/docx/partialDoc123' },
+  });
+  assert.equal(push.textContent, '重新推送');
+  assert.match(push.title, /复用上次创建/);
+});
+
+test('较晚返回的旧会话状态不会覆盖已经完成的后台推送结果', async (t) => {
+  let resolveState;
+  const runtime = (message) => {
+    if (message.kind === 'zy-feishu-inline-state')
+      return new Promise((resolve) => {
+        resolveState = resolve;
+      });
+    if (message.kind === 'zy-feishu-inline-save')
+      return Promise.resolve({ kind: 'done', url: 'https://www.feishu.cn/docx/freshDoc123' });
+    return Promise.resolve({ id: 1 });
+  };
+  const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="tweetText">后台收稿</div>' + stats() + '</article>';
+  const { doc, frame, press } = await page(t, html, '/writer/status/123', payload, runtime);
+  await frame();
+  const push = doc.querySelector('[data-zy-x-feishu]');
+  press('click', push);
+  await tick();
+  assert.equal(push.textContent, '已保存到飞书');
+  resolveState({ configured: true, state: null });
+  await tick();
+  assert.equal(push.textContent, '已保存到飞书');
+});
+
+test('非 Mac 系统不在 X 主帖显示只能由本机助手完成的飞书按钮', async (t) => {
+  const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="tweetText">普通帖子</div>' + stats() + '</article>';
+  const { doc, frame } = await page(
+    t,
+    html,
+    '/writer/status/123',
+    payload,
+    undefined,
+    (w) => Object.defineProperty(w.navigator, 'platform', { value: 'Win32' })
+  );
+  await frame();
+  await tick();
+  assert.equal(doc.querySelector('[data-zy-x-feishu]'), null);
 });

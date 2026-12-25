@@ -35,6 +35,20 @@ test('MV3 只申请下载、任务状态、本机助手和媒体域权限，安�
   assert.equal(opened.openerTabId, 19);
 });
 
+test('飞书内联按钮的实色状态与白字保持可读对比度', () => {
+  const css = load('inline.css');
+  const start = css.indexOf('button[data-zy-x-feishu]');
+  const block = css.slice(start, css.indexOf('@media (max-width: 520px)', start));
+  const colors = [...block.matchAll(/background:\s*(#[0-9a-f]{6})/gi)].map((match) => match[1]);
+  const luminance = (hex) => {
+    const values = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255);
+    const linear = values.map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+  };
+  assert(colors.length >= 4);
+  for (const color of colors) assert(1.05 / (luminance(color) + 0.05) >= 4.5, color);
+});
+
 test('下载任务拒绝外部页面、伪造媒体地址、HLS 和不安全文件名', async () => {
   const msg = { kind: 'zy-download', index: 2, id: '989', url: high };
   downloads.length = 0;
