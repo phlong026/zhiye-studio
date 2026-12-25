@@ -94,7 +94,7 @@ function setup(documents, overrides = {}) {
   }
   const save = (options = access, read = async () => ({ ext: 'jpg', data: 'YWJj' })) =>
     saveNote(
-      { folder, note, previousUrl: overrides.previousUrl },
+      { folder, note: overrides.note || note, previousUrl: overrides.previousUrl },
       run,
       read,
       () => {},
@@ -202,4 +202,29 @@ test('两次独立上传的图片凭据不同，确认为同一文件后才允�
   );
   await f.save();
   assert.deepEqual(f.removed, ['badDoc']);
+});
+
+test('飞书把同一格式的文本在换行处拆成多段时，仍复用完整文档', async () => {
+  const styled = {
+    type: 'p',
+    runs: [
+      { text: '重点', bold: true },
+      { text: '：第一行\n第二行' },
+    ],
+  };
+  const customNote = { ...note, blocks: [styled] };
+  const source = feishuDocument(normalize(customNote)).blocks;
+  const split = structuredClone(source);
+  const plain = { bold: false, italic: false, strikethrough: false, inline_code: false, underline: false };
+  split[1].text.elements = [
+    { text_run: { content: '重点', text_element_style: { ...plain, bold: true } } },
+    { text_run: { content: '：第一行\n', text_element_style: plain } },
+    { text_run: { content: '第二行', text_element_style: plain } },
+  ];
+  const f = setup({ serverSplit: split }, { note: customNote });
+  const result = await f.save();
+  assert.match(result.url, /serverSplit$/);
+  assert.equal(result.reused, true);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
 });

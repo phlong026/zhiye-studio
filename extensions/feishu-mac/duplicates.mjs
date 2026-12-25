@@ -22,6 +22,32 @@ async function pages(call, path, params, field) {
 }
 
 // Compare the ordered text and formatting, ignoring default style fields supplied by Feishu.
+function textRuns(elements) {
+  if (!Array.isArray(elements)) return null;
+  const runs = [];
+  for (const item of elements) {
+    const run = item?.text_run;
+    if (!run || typeof run.content !== 'string') return null;
+    const source = run.text_element_style || {};
+    const style = {
+      bold: !!source.bold,
+      italic: !!source.italic,
+      strikethrough: !!source.strikethrough,
+      inline_code: !!source.inline_code,
+      underline: !!source.underline,
+      text_color: source.text_color || false,
+      background_color: source.background_color || false,
+      link: source.link?.url || '',
+    };
+    const signature = JSON.stringify(style);
+    // Feishu may split one submitted run at a newline. Join adjacent pieces
+    // with identical formatting before comparing the ordered text and styles.
+    if (runs.at(-1)?.signature === signature) runs.at(-1).content += run.content;
+    else runs.push({ signature, content: run.content });
+  }
+  return runs;
+}
+
 function sameBlock(row, expected) {
   if (row.block_type !== expected.block_type || row.children?.length || row.comment_ids?.length) return false;
   if (row.block_type === 27) return !!row.image?.token && !row.image.caption?.content;
@@ -29,22 +55,12 @@ function sameBlock(row, expected) {
   const key = Object.keys(expected).find((k) => k !== 'block_type');
   const style = row[key]?.style;
   if ((style?.align && style.align !== 1) || style?.folded) return false;
-  const actual = row[key]?.elements;
+  const actual = textRuns(row[key]?.elements),
+    submitted = textRuns(expected[key].elements);
   return (
-    Array.isArray(actual) &&
-    actual.length === expected[key].elements.length &&
-    actual.every((item, i) => {
-      const a = item.text_run,
-        b = expected[key].elements[i].text_run;
-      if (!a || a.content !== b.content) return false;
-      const left = a.text_element_style || {},
-        right = b.text_element_style || {};
-      return (
-        ['bold', 'italic', 'strikethrough', 'inline_code', 'underline', 'text_color', 'background_color'].every(
-          (k) => (left[k] || false) === (right[k] || false)
-        ) && left.link?.url === right.link?.url
-      );
-    })
+    !!actual &&
+    actual.length === submitted.length &&
+    actual.every((run, i) => run.signature === submitted[i].signature && run.content === submitted[i].content)
   );
 }
 
