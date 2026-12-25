@@ -139,7 +139,7 @@
     const { btn, label, open } = controller;
     const kind = state?.kind;
     let text = feishuBadge;
-    let title = '将当前 X 主帖和图片保存到已配置的飞书文件夹';
+    let title = '将当前 X 主帖的图文或视频保存到已配置的飞书文件夹';
     let mode = '';
     if (kind === 'setup' || kind === 'settings' || state?.settings) {
       text = '配置飞书';
@@ -151,15 +151,18 @@
     } else if (kind === 'done' && state.url) {
       const missing = Number(state.missing) || 0;
       if (missing) {
-        text = '已保存（缺 ' + missing + ' 图）';
-        title = '已保存，但 ' + missing + ' 张图片改为原图链接。点击打开飞书文档';
+        text = '已保存（缺 ' + missing + ' 项）';
+        title =
+          '已保存，' +
+          (state.warning || missing + ' 项媒体未能转存，已保留原链接。') +
+          '点击打开飞书文档';
       } else {
         text = '已保存到飞书';
         title = '点击打开飞书文档';
       }
       mode = 'ok';
     } else if (kind === 'error') {
-      text = '重新推送';
+      text = state.label || '重新推送';
       title = state.message || '推送未完成，请重试';
       if (state.url) title += '。重试会先核对并复用上次创建的文档。';
       mode = 'error';
@@ -265,6 +268,14 @@
     const note = noPosts() ? null : readControllerNote(current);
     if (!note) {
       renderFeishu(current, { kind: 'error', message: '原帖尚未加载完整，请展开后重试。' });
+      return;
+    }
+    if (note.truncated) {
+      renderFeishu(current, {
+        kind: 'error',
+        label: '展开全文后推送',
+        message: '原帖正文尚未展开，请先点击“显示更多”，等全文显示后再推送。',
+      });
       return;
     }
     current.busy = true;

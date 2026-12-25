@@ -26,6 +26,10 @@ const note = {
     { type: 'p', runs: [{ text: '正文' }] },
   ],
 };
+const videoBytes = Buffer.from([
+  0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+  0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x32,
+]).toString('base64');
 const fake = `#!/usr/bin/env node
 const args = process.argv.slice(2);
 const print = o => console.log(JSON.stringify(o));
@@ -45,7 +49,9 @@ else if (args[0]==='api' && args[1]==='POST' && args[2]==='/open-apis/docx/v1/do
   print({ok:true,data:{document:{document_id:'testDoc123'}}});
 else if (args[0]==='api' && args[1]==='POST' && args[2]?.endsWith('/children')) {
   const body = JSON.parse(args[args.indexOf('--data') + 1]);
-  print({ok:true,data:{children:body.children.map((child,i)=>({...child,block_id:'block' + i}))}});
+  print({ok:true,data:{children:body.children.map((child,i)=>child.block_type===23
+    ? {block_id:'view' + i,block_type:33,children:['file' + i],view:{view_type:1}}
+    : {...child,block_id:'block' + i})}});
 } else if (args[0]==='api' && args[1]==='PATCH' && args[2]?.endsWith('/batch_update')) print({ok:true,data:{}});
 else if (args[0]==='api' && args[1]==='DELETE') print({ok:true,data:{}});
 else if (args[0]==='api' && args[1]==='GET' && args[2]==='/open-apis/drive/v1/files')
@@ -139,6 +145,7 @@ async function call(
       frames.push(msg);
       buffer = buffer.subarray(end);
       if (msg.kind === 'image') child.stdin.write(frame({ kind: 'photo', media: { ext: 'png', data: 'iVBORw==' } }));
+      if (msg.kind === 'video') child.stdin.write(frame({ kind: 'video', media: { ext: 'mp4', data: videoBytes } }));
     }
   });
   const data = frame(request);
@@ -276,6 +283,41 @@ test('长连接中传递图片，进度和成功消息带真实返回的文档 I
   );
   assert.equal(rows.at(-1).url, 'https://www.feishu.cn/docx/testDoc123');
   assert.equal(rows.at(-1).missing, 0);
+});
+
+test('长连接按文件块传输原视频并完成绑定，不把视频地址传给飞书 CLI', async (t) => {
+  const [status] = await call(t, { kind: 'status' });
+  const videoNote = {
+    url: 'https://x.com/test/status/54321',
+    title: '视频帖子',
+    videos: 1,
+    blocks: [
+      {
+        type: 'video',
+        index: 1,
+        options: [
+          {
+            url: 'https://video.twimg.com/ext_tw_video/54321/pu/vid/avc1/1280x720/clip.mp4',
+            width: 1280,
+            height: 720,
+          },
+        ],
+      },
+      { type: 'p', runs: [{ text: '视频之后的文字' }] },
+    ],
+  };
+  const rows = await call(t, {
+    kind: 'save',
+    folder,
+    account: status.account,
+    note: videoNote,
+  });
+  assert.deepEqual(
+    rows.filter((row) => row.kind !== 'progress').map((row) => row.kind),
+    ['video', 'done']
+  );
+  assert.equal(rows.at(-1).missing, 0);
+  assert.equal(rows.at(-1).url, 'https://www.feishu.cn/docx/testDoc123');
 });
 
 test('文档授权返回失败时保留错误状态，无法把任意网址转换为飞书授权页', async (t) => {

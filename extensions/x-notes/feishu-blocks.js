@@ -90,6 +90,12 @@ export function feishuImageLink(src) {
   return { block_type: 2, text: { elements: [element(label, { href })] } };
 }
 
+export function feishuVideoLink(url, index) {
+  const href = Zhiye.link(url);
+  const label = '视频 ' + two(index) + (Zhiye.xPage.test(href) ? ' · 在原帖观看' : ' 未能保存');
+  return { block_type: 2, text: { elements: [element(label, { href: Zhiye.xPage.test(href) ? href : '' })] } };
+}
+
 export function feishuDocument(note, savedAt = new Date()) {
   const url = Zhiye.link(note.url);
   if (!Zhiye.xPage.test(url)) throw new Error('原帖链接无效，请重新读取');
@@ -99,7 +105,9 @@ export function feishuDocument(note, savedAt = new Date()) {
       .trim() || 'X 笔记';
   const title = name.length > 800 ? parts(name, 799).next().value + '…' : name;
   const blocks = [],
-    images = [];
+    images = [],
+    videos = [],
+    videoSlots = [];
   const person = [note.author, note.handle && note.handle !== note.author ? '(' + note.handle + ')' : '']
     .filter(Boolean)
     .join(' ');
@@ -110,8 +118,9 @@ export function feishuDocument(note, savedAt = new Date()) {
   appendText(blocks, 'blockquote', [{ text: '⏰ 剪存时间：' + clipTime(savedAt) }]);
   appendText(blocks, 'blockquote', [{ text: '✂️ 本文档由 知页 · X 笔记 一键生成' }]);
   const header = blocks.length;
-  const byline = [note.author, note.handle !== note.author && note.handle, note.time].filter(Boolean).join(' · ');
-  appendText(blocks, 'p', [{ text: byline ? byline + ' · ' : '' }, { text: '查看原帖', href: url }]);
+  const byline = [note.author, note.handle !== note.author && note.handle].filter(Boolean).join(' · ');
+  const bylineText = [byline, note.time].filter(Boolean).join(' · ');
+  appendText(blocks, 'p', [{ text: bylineText ? bylineText + ' · ' : '' }, { text: '查看原帖', href: url }]);
   if (note.truncated) appendText(blocks, 'blockquote', [{ text: '原帖尚未完全展开，仅保留已显示的部分。' }]);
   for (const b of note.blocks) {
     if (b.type === 'image') {
@@ -120,12 +129,21 @@ export function feishuDocument(note, savedAt = new Date()) {
       images.push({ index: blocks.length, src });
       blocks.push({ block_type: 27, image: {} });
     } else if (b.type === 'video') {
-      appendText(blocks, 'p', [{ text: '视频 ' + two(b.index) + ' · 在原帖观看', href: url }]);
+      const name = Zhiye.fileKey(note.id, b.index, Zhiye.videoTitle(note, b), note.videos);
+      const slot = { index: blocks.length, videoIndex: b.index, name };
+      videoSlots.push(slot);
+      const mp4 = Zhiye.mp4(b.options?.[0]?.url);
+      if (!mp4) {
+        blocks.push(feishuVideoLink(url, b.index));
+      } else {
+        videos.push(slot);
+        blocks.push({ block_type: 23, file: { token: '' } });
+      }
     } else if (b.type === 'hr') {
       blocks.push({ block_type: 22, divider: {} });
     } else {
       appendText(blocks, b.type, b.runs);
     }
   }
-  return { title, blocks, images, header };
+  return { title, url, blocks, images, videos, videoSlots, byline, header };
 }

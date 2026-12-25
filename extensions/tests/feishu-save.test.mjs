@@ -15,6 +15,34 @@ const note = { title: '采集样例', url, time: '2026年12月12日', blocks: [p
 const request = { note, folder };
 const jpg = Buffer.from([255, 216, 255, 224]);
 const jpg64 = jpg.toString('base64');
+const mp4 = Buffer.from([
+  0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+  0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x32,
+]);
+const mp4Note = {
+  title: '视频样例',
+  url,
+  time: '2026年12月12日',
+  videos: 1,
+  blocks: [
+    p('前文'),
+    {
+      type: 'video',
+      index: 1,
+      title: '原片',
+      poster: 'https://pbs.twimg.com/ext_tw_video_thumb/88/pu/img/poster.jpg',
+      options: [
+        {
+          url: 'https://video.twimg.com/ext_tw_video/88/pu/vid/avc1/1920x1080/original.mp4',
+          width: 1920,
+          height: 1080,
+          title: '原片',
+        },
+      ],
+    },
+    p('后文'),
+  ],
+};
 const noWait = async () => {};
 function virtualClock() {
   let time = 0;
@@ -53,7 +81,16 @@ function simulatedRun(overrides = {}) {
         const custom = await overrides.children(args, body, calls);
         if (custom !== undefined) return custom;
       }
-      const children = body.children.map((child) => ({ ...child, block_id: 'block' + block++ }));
+      const children = body.children.map((child) => {
+        if (child.block_type !== 23) return { ...child, block_id: 'block' + block++ };
+        const serial = block++;
+        return {
+          block_id: 'fileView' + serial,
+          block_type: 33,
+          children: ['fileInner' + serial],
+          view: { view_type: 1 },
+        };
+      });
       return { code: 0, data: { children } };
     }
     if (method === 'PATCH' && path?.endsWith('/batch_update')) {
@@ -236,6 +273,148 @@ test('图片获取或上传失败，原位写入原图链接并删除空占位�
     assert.deepEqual(payload(remove), { start_index: 5, end_index: 6 });
     assert.equal(fixture.calls.filter((args) => args[1] === 'PATCH').length, 0);
   }
+});
+
+test('视频原字节上传到飞书文件块并按原位置绑定，保留文件名和视频顺序', async () => {
+  const uploads = [];
+  const fixture = simulatedRun({
+    async upload(args, options) {
+      const local = option(args, '--file');
+      const bytes = await readFile(join(options.cwd, local));
+      uploads.push({ body: payload(args), bytes });
+      return { code: 0, data: { file_token: 'videoTok123' } };
+    },
+  });
+  const reads = [];
+  const result = await saveNote(
+    { folder, note: mp4Note },
+    fixture.run,
+    async (index, kind) => {
+      reads.push([index, kind]);
+      return { data: mp4.toString('base64'), ext: 'mp4' };
+    },
+    () => {},
+    noWait
+  );
+  assert.equal(result.missing, 0);
+  assert.equal(result.warning, '');
+  assert.deepEqual(reads, [[0, 'video']]);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].body.parent_type, 'docx_file');
+  assert.equal(uploads[0].body.parent_node, 'fileInner5');
+  assert.equal(uploads[0].body.size, mp4.length);
+  assert.match(uploads[0].body.file_name, /^原片\.mp4$/);
+  assert.deepEqual(uploads[0].bytes, mp4);
+  const bind = fixture.calls.find((args) => args[1] === 'PATCH');
+  assert.deepEqual(payload(bind).requests, [
+    { block_id: 'fileInner5', replace_file: { token: 'videoTok123' } },
+  ]);
+  const create = payload(
+    fixture.calls.find(
+      (args) => args[1] === 'POST' && args[2].endsWith('/children') && payload(args).index === -1
+    )
+  );
+  assert(create.children.some((block) => block.block_type === 23));
+  assert.doesNotMatch(JSON.stringify(create), /video\.twimg\.com|original\.mp4/);
+});
+
+test('视频获取或上传失败时原位回退原帖链接并移除空文件块，后文保持不变', async () => {
+  for (const failure of ['read', 'upload']) {
+    const fixture = simulatedRun({
+      upload() {
+        if (failure === 'upload') return { code: 500 };
+      },
+    });
+    const result = await saveNote(
+      { folder, note: mp4Note },
+      fixture.run,
+      async () => (failure === 'read' ? null : { data: mp4.toString('base64'), ext: 'mp4' }),
+      () => {},
+      noWait
+    );
+    assert.equal(result.missing, 1);
+    assert.match(result.warning, /视频/);
+    const inserts = fixture.calls.filter((args) => {
+      const body = payload(args);
+      return (
+        args[1] === 'POST' &&
+        args[2].endsWith('/children') &&
+        body.index !== -1 &&
+        body.children[0]?.block_type === 2
+      );
+    });
+    assert.equal(inserts.length, 1);
+    const fallback = payload(inserts[0]);
+    assert.equal(fallback.index, 6);
+    assert.match(JSON.stringify(fallback.children[0]), /视频 01.*原帖/);
+    const remove = fixture.calls.find((args) => args[1] === 'DELETE');
+    assert.deepEqual(payload(remove), { start_index: 5, end_index: 6 });
+    assert.equal(fixture.calls.filter((args) => args[1] === 'PATCH').length, 0);
+  }
+});
+
+test('视频没有可用 MP4 时明确报告未转存，保留原帖链接而不是误报完整', async () => {
+  let uploads = 0;
+  const fixture = simulatedRun({
+    upload() {
+      uploads++;
+      return { code: 500 };
+    },
+  });
+  const onlyHls = {
+    ...mp4Note,
+    blocks: mp4Note.blocks.map((block) =>
+      block.type === 'video'
+        ? {
+            ...block,
+            options: [
+              {
+                url: 'https://video.twimg.com/ext_tw_video/88/pl/index.m3u8',
+                width: 1920,
+                height: 1080,
+              },
+            ],
+          }
+        : block
+    ),
+  };
+  const result = await saveNote(
+    { folder, note: onlyHls },
+    fixture.run,
+    async () => assert.fail('HLS 不应作为视频读取'),
+    () => {},
+    noWait
+  );
+  assert.match(result.url, /Doc98765432$/);
+  assert.equal(result.missing, 1);
+  assert.match(result.warning, /视频.*原帖/);
+  assert.equal(uploads, 0);
+  const body = payload(
+    fixture.calls.find(
+      (args) => args[1] === 'POST' && args[2].endsWith('/children') && payload(args).index === -1
+    )
+  );
+  assert.match(JSON.stringify(body), /视频 01.*原帖/);
+  assert.doesNotMatch(JSON.stringify(body), /block_type":23|m3u8/);
+});
+
+test('未完全展开的正文在统一保存入口再次拒绝，不能绕过页面按钮写入', async () => {
+  let calls = 0;
+  const run = async () => {
+    calls++;
+    return created;
+  };
+  await assert.rejects(
+    saveNote(
+      { folder, note: { ...note, truncated: true } },
+      run,
+      null,
+      () => {},
+      noWait
+    ),
+    /展开全文|未完全展开/
+  );
+  assert.equal(calls, 0);
 });
 
 test('多批写入单批不超过 50，受限重试沿用同一请求标记，不重复建档或插图', async () => {

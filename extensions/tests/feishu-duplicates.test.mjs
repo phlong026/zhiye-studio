@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { saveNote } from '../feishu-mac/save.mjs';
 import { normalize } from '../x-notes/layout.js';
-import { feishuDocument, feishuImageLink } from '../x-notes/feishu-blocks.js';
+import { feishuDocument, feishuImageLink, feishuVideoLink } from '../x-notes/feishu-blocks.js';
 
 const folder = 'folder12345',
   title = '同名长文',
@@ -20,6 +20,77 @@ const first = blocks[header + 1];
 const last = blocks[header + 3];
 const full = [...blocks.slice(0, header), byline, first, { block_type: 27, image: { token: 'image' } }, last];
 const partial = full.slice(0, header + 2);
+const videoNote = {
+  ...note,
+  videos: 1,
+  blocks: [
+    text('视频前'),
+    {
+      type: 'video',
+      index: 1,
+      title: '原片',
+      poster: '',
+      options: [
+        {
+          url: 'https://video.twimg.com/ext_tw_video/1234/pu/vid/avc1/1920x1080/original.mp4',
+          width: 1920,
+          height: 1080,
+          title: '原片',
+        },
+      ],
+    },
+    text('视频后'),
+  ],
+};
+const unavailableVideoNote = {
+  ...videoNote,
+  blocks: videoNote.blocks.map((block) =>
+    block.type === 'video'
+      ? {
+          ...block,
+          options: [
+            {
+              url: 'https://video.twimg.com/ext_tw_video/1234/pu/vid/avc1/1280x720/playlist.m3u8',
+              width: 1280,
+              height: 720,
+            },
+          ],
+        }
+      : block
+  ),
+};
+const videoSource = feishuDocument(normalize(videoNote));
+const mp4 = Buffer.from([
+  0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+  0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x32,
+]);
+
+function materializeVideo(source, token) {
+  const result = [];
+  for (let index = 0; index < source.blocks.length; index++) {
+    const block = source.blocks[index];
+    if (block.block_type !== 23) {
+      result.push(structuredClone(block));
+      continue;
+    }
+    const video = source.videos.find((entry) => entry.index === index);
+    const wrapper = 'viewVideo' + index;
+    const child = 'fileVideo' + index;
+    result.push({
+      block_type: 33,
+      block_id: wrapper,
+      children: [child],
+      view: { view_type: 1 },
+    });
+    result.push({
+      block_type: 23,
+      block_id: child,
+      parent_id: wrapper,
+      file: { name: video.name, token },
+    });
+  }
+  return result;
+}
 
 function setup(documents, overrides = {}) {
   const removed = [],
@@ -29,10 +100,66 @@ function setup(documents, overrides = {}) {
     uploads = 0,
     serial = 0;
   const ids = new WeakMap();
+  const uploadNames = new Map();
   const idOf = (block) => {
     if (!ids.has(block)) ids.set(block, 'stable' + ++serial);
     return ids.get(block);
   };
+  function topIndexes(rows) {
+    const wrappers = new Set(
+      rows.filter((row) => Array.isArray(row.children) && row.block_id).map((row) => row.block_id)
+    );
+    return rows.flatMap((row, index) => (row.parent_id && wrappers.has(row.parent_id) ? [] : [index]));
+  }
+  function insertAt(rows, index, children) {
+    const inserted = [];
+    const returned = [];
+    for (const child of children) {
+      if (child.block_type === 23) {
+        const outer = {
+          ...child,
+          block_id: 'mockView' + ++serial,
+          block_type: 33,
+          children: [],
+          view: { view_type: 1 },
+        };
+        const inner = {
+          block_type: 23,
+          block_id: 'mockFile' + ++serial,
+          parent_id: outer.block_id,
+          file: { token: '' },
+        };
+        outer.children = [inner.block_id];
+        inserted.push(outer, inner);
+        returned.push({ ...outer });
+      } else {
+        const block = { ...child };
+        inserted.push(block);
+        returned.push({ ...block, block_id: idOf(block) });
+      }
+    }
+    const at =
+      index === -1
+        ? rows.length
+        : (() => {
+            const top = topIndexes(rows);
+            return index >= top.length ? rows.length : top[index];
+          })();
+    return {
+      rows: [...rows.slice(0, at), ...inserted, ...rows.slice(at)],
+      returned,
+    };
+  }
+  function deleteRange(rows, start, end) {
+    const top = topIndexes(rows);
+    const indexes = top.slice(start, end);
+    const idsToRemove = new Set(indexes.map((index) => rows[index].block_id).filter(Boolean));
+    const remove = new Set(indexes);
+    rows.forEach((row, index) => {
+      if (row.parent_id && idsToRemove.has(row.parent_id)) remove.add(index);
+    });
+    return rows.filter((_, index) => !remove.has(index));
+  }
   async function run(args, options) {
     const [, method, path] = args;
     const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1]) : {};
@@ -61,12 +188,17 @@ function setup(documents, overrides = {}) {
     }
     if (method === 'GET' && path.endsWith('/blocks')) {
       const id = path.split('/').at(-2);
-      const children = documents[id].map((b) => ({ ...b, block_id: idOf(b), parent_id: id }));
+      const children = documents[id].map((b) => ({
+        ...b,
+        block_id: b.block_id || idOf(b),
+        parent_id: b.parent_id ?? id,
+      }));
+      const top = children.filter((row) => row.parent_id === id);
       const page = {
         block_id: id,
         block_type: 1,
         page: { elements: [{ text_run: { content: title } }] },
-        children: children.map((b) => b.block_id),
+        children: top.map((b) => b.block_id),
       };
       return params.page_token
         ? ok({ items: children, has_more: false })
@@ -98,15 +230,28 @@ function setup(documents, overrides = {}) {
       uploads++;
       const failure = overrides.upload?.(uploads, args);
       if (failure) return failure;
-      return ok({ file_token: 'uploaded' + uploads });
+      const token = 'uploaded' + uploads;
+      uploadNames.set(token, data.file_name);
+      return ok({ file_token: token });
     }
     if (method === 'PATCH' && path.endsWith('/blocks/batch_update')) {
       const id = path.split('/')[5];
       assert(Array.isArray(data.requests));
       for (const request of data.requests) {
-        const block = documents[id].find((candidate) => idOf(candidate) === request.block_id);
+        const block = documents[id].find(
+          (candidate) => (candidate.block_id || idOf(candidate)) === request.block_id
+        );
         assert(block);
-        const updated = { ...block, image: { token: request.replace_image.token } };
+        const updated = request.replace_file
+          ? {
+              ...block,
+              file: {
+                ...(block.file || {}),
+                token: request.replace_file.token,
+                name: uploadNames.get(request.replace_file.token) || block.file?.name || '',
+              },
+            }
+          : { ...block, image: { token: request.replace_image.token } };
         ids.set(updated, ids.get(block));
         documents[id] = documents[id].map((candidate) => (candidate === block ? updated : candidate));
       }
@@ -116,10 +261,7 @@ function setup(documents, overrides = {}) {
       const id = path.split('/')[5];
       const failure = overrides.batchDelete?.(id, data);
       if (failure) return failure;
-      documents[id] = [
-        ...documents[id].slice(0, data.start_index),
-        ...documents[id].slice(data.end_index),
-      ];
+      documents[id] = deleteRange(documents[id], data.start_index, data.end_index);
       return ok({});
     }
     assert(path.endsWith('/children'));
@@ -128,27 +270,19 @@ function setup(documents, overrides = {}) {
       parent = parts[7];
     assert.equal(parent, id);
     assert.equal(method, 'POST');
+    const failure = overrides.children?.(args, data);
+    if (failure) return failure;
     if (data.index === -1) {
-      const inserted = [];
-      const rows = data.children.map((child) => {
-        const block = { ...child };
-        inserted.push(block);
-        return { ...block, block_id: idOf(block) };
-      });
-      documents[id] = [...documents[id], ...inserted];
+      const { rows, returned } = insertAt(documents[id], -1, data.children);
+      documents[id] = rows;
       written.push(id);
-      return ok({ children: rows });
+      return ok({ children: returned });
     }
     assert(Number.isInteger(data.index));
-    const blocksToInsert = data.children.map((child) => ({ ...child }));
-    documents[id] = [
-      ...documents[id].slice(0, data.index),
-      ...blocksToInsert,
-      ...documents[id].slice(data.index),
-    ];
-    const rows = blocksToInsert.map((block) => ({ ...block, block_id: idOf(block) }));
+    const { rows, returned } = insertAt(documents[id], data.index, data.children);
+    documents[id] = rows;
     written.push(id);
-    return ok({ children: rows });
+    return ok({ children: returned });
   }
   const save = (options = access, read = async () => ({ ext: 'jpg', data: 'YWJj' })) =>
     saveNote(
@@ -175,6 +309,30 @@ test('完整稿优先于同长度空图片占位残稿，直接复用完整稿�
   assert.deepEqual(f.written, []);
   assert.deepEqual(f.removed, []);
   assert(docs.goodDoc.every((row) => row.block_id === undefined));
+});
+
+test('首页与详情页署名日期详略不同，同一原帖仍复用完整文档', async () => {
+  const timed = { ...note, time: '2:38 PM · Dec 25, 2026' };
+  for (const [existing, current] of [
+    [note, timed],
+    [timed, note],
+  ]) {
+    const existingNote = normalize({
+      ...existing,
+      timeLabel: existing.time || existing.timeLabel || '',
+    });
+    const doc = feishuDocument(existingNote).blocks.map((block) =>
+      block.block_type === 27 ? { ...block, image: { token: 'image' } } : block
+    );
+    const docs = { datedDoc: structuredClone(doc) };
+    const f = setup(docs, { note: current });
+    const result = await f.save(access, async () => assert.fail('不应重新取图'));
+    assert.match(result.url, /datedDoc$/);
+    assert.equal(result.reused, true);
+    assert.deepEqual(f.created, []);
+    assert.deepEqual(f.written, []);
+    assert.deepEqual(f.removed, []);
+  }
 });
 
 test('回退链接写入后删除占位限流，再次保存复用同一文档上传并清理多余链接', async () => {
@@ -416,7 +574,8 @@ test('两次独立上传的图片凭据不同，确认为同一文件后才允�
     { goodDoc: full, badDoc: [...partial, { block_type: 27, image: { token: 'reupload' } }] },
     { identical: true }
   );
-  await f.save();
+  const result = await f.save();
+  assert.equal(result.warning, '');
   assert.deepEqual(f.removed, ['badDoc']);
 });
 
@@ -480,4 +639,344 @@ test('旧版残稿先补引用块，再按原位置续传正文并绑定原图',
   assert.match(JSON.stringify(docs.legacyPending[0]), /原文链接/);
   assert.equal(docs.legacyPending[header + 2].image.token, 'uploaded1');
   assert.deepEqual(docs.legacyPending.at(-1), last);
+});
+
+test('包含视频的完整同名文档直接复用文件块，不重新下载或上传视频', async () => {
+  const docs = { videoDoc: materializeVideo(videoSource, 'videoToken123') };
+  const f = setup(docs, { note: videoNote });
+  const result = await f.save(access, async () => assert.fail('不应重新读取视频'));
+  assert.match(result.url, /videoDoc$/);
+  assert.equal(result.reused, true);
+  assert.equal(result.missing, 0);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
+  assert.deepEqual(f.removed, []);
+  assert.equal(docs.videoDoc[videoSource.videos[0].index + 1].file.token, 'videoToken123');
+});
+
+test('当前读取不到视频地址时仍复用已有的完整视频文件块', async () => {
+  const docs = { videoDoc: materializeVideo(videoSource, 'videoToken123') };
+  const f = setup(docs, { note: unavailableVideoNote });
+  const result = await f.save(access, async () => assert.fail('不应重新读取视频'));
+  assert.match(result.url, /videoDoc$/);
+  assert.equal(result.reused, true);
+  assert.equal(result.missing, 0);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
+  assert.deepEqual(f.removed, []);
+});
+
+test('已有完整视频文件块时，同一帖仅保留视频链接的副本可确认清理', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  const materialized = materializeVideo(videoSource, 'videoToken123');
+  const fallbackDoc = [
+    ...materialized.slice(0, videoIndex),
+    feishuVideoLink(videoSource.url, videoSource.videos[0].videoIndex),
+    ...materialized.slice(videoIndex + 2),
+  ];
+  const docs = { goodDoc: materialized, badDoc: fallbackDoc };
+  const f = setup(docs, { note: unavailableVideoNote });
+  const result = await f.save(access, async () => assert.fail('不应重新读取视频'));
+  assert.match(result.url, /goodDoc$/);
+  assert.equal(result.reused, true);
+  assert.equal(result.warning, '');
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, ['badDoc']);
+});
+
+test('空文件块和已写前缀可以续存，只上传一次视频并补写后文', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  const pending = materializeVideo(videoSource, '').slice(0, videoIndex + 2);
+  const docs = { pendingVideo: structuredClone(pending) };
+  const f = setup(docs, { note: videoNote });
+  const reads = [];
+  const result = await f.save(access, async (index, kind) => {
+    reads.push([index, kind]);
+    return { data: mp4.toString('base64'), ext: 'mp4' };
+  });
+  assert.match(result.url, /pendingVideo$/);
+  assert.equal(result.reused, false);
+  assert.equal(result.resumed, true);
+  assert.equal(result.missing, 0);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(reads, [[0, 'video']]);
+  assert.deepEqual(f.written, ['pendingVideo']);
+  assert.equal(docs.pendingVideo[videoIndex + 1].file.token, 'uploaded1');
+  assert.equal(docs.pendingVideo.at(-1).block_type, 2);
+  assert.deepEqual(f.removed, []);
+});
+
+test('视频只有回退链接时原位恢复文件块、上传一次并删除链接', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  const materialized = materializeVideo(videoSource, 'videoToken123');
+  const fallback = feishuVideoLink(videoSource.url, videoSource.videos[0].videoIndex);
+  const docs = {
+    fallbackVideo: [
+      ...materialized.slice(0, videoIndex),
+      fallback,
+      ...materialized.slice(videoIndex + 2),
+    ],
+  };
+  const f = setup(docs, { note: videoNote });
+  const reads = [];
+  const result = await f.save(access, async (index, kind) => {
+    reads.push([index, kind]);
+    return { data: mp4.toString('base64'), ext: 'mp4' };
+  });
+  assert.match(result.url, /fallbackVideo$/);
+  assert.equal(result.resumed, true);
+  assert.equal(result.missing, 0);
+  assert.equal(result.warning, '');
+  assert.deepEqual(reads, [[0, 'video']]);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, []);
+  assert.equal(docs.fallbackVideo.length, materialized.length);
+  assert.equal(docs.fallbackVideo[videoIndex].block_type, 33);
+  assert.equal(docs.fallbackVideo[videoIndex + 1].file.token, 'uploaded1');
+  assert(!JSON.stringify(docs.fallbackVideo).includes('在原帖观看'));
+});
+
+test('空文件块与紧邻视频链接可以直接恢复配对，绑定后只删除多余链接', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  const materialized = materializeVideo(videoSource, '');
+  const fallback = feishuVideoLink(videoSource.url, videoSource.videos[0].videoIndex);
+  const docs = {
+    pairedVideo: [
+      ...materialized.slice(0, videoIndex + 2),
+      fallback,
+      ...materialized.slice(videoIndex + 2),
+    ],
+  };
+  const f = setup(docs, { note: videoNote });
+  const reads = [];
+  const result = await f.save(access, async (index, kind) => {
+    reads.push([index, kind]);
+    return { data: mp4.toString('base64'), ext: 'mp4' };
+  });
+  assert.match(result.url, /pairedVideo$/);
+  assert.equal(result.missing, 0);
+  assert.equal(result.warning, '');
+  assert.deepEqual(reads, [[0, 'video']]);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, []);
+  assert.equal(docs.pairedVideo.length, materialized.length);
+  assert.equal(docs.pairedVideo.filter((block) => block.block_type === 33).length, 1);
+  assert.equal(docs.pairedVideo[videoIndex + 1].file.token, 'uploaded1');
+  assert(!JSON.stringify(docs.pairedVideo).includes('在原帖观看'));
+});
+
+test('视频占位删除结果不明后，下次保存恢复文件块并重试上传', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  const docs = { ambiguousVideo: materializeVideo(videoSource, '') };
+  const behavior = { failUpload: true, ambiguousDelete: true };
+  const f = setup(docs, {
+    note: videoNote,
+    upload: () => (behavior.failUpload ? { code: 500 } : undefined),
+    batchDelete(id, data) {
+      if (!behavior.ambiguousDelete || data.start_index !== videoIndex) return;
+      behavior.ambiguousDelete = false;
+      docs[id].splice(videoIndex, 2);
+      return { code: 99991400 };
+    },
+  });
+  const first = await f.save(access, async () => ({
+    data: mp4.toString('base64'),
+    ext: 'mp4',
+  }));
+  assert.match(first.url, /ambiguousVideo$/);
+  assert.equal(first.missing, 1);
+  assert(first.warning);
+  assert.equal(docs.ambiguousVideo[videoIndex].block_type, 2);
+  assert.match(JSON.stringify(docs.ambiguousVideo[videoIndex]), /在原帖观看/);
+  assert.deepEqual(f.created, []);
+
+  behavior.failUpload = false;
+  const reads = [];
+  const second = await f.save(access, async (index, kind) => {
+    reads.push([index, kind]);
+    return { data: mp4.toString('base64'), ext: 'mp4' };
+  });
+  assert.match(second.url, /ambiguousVideo$/);
+  assert.equal(second.missing, 0);
+  assert.equal(second.warning, '');
+  assert.deepEqual(reads, [[0, 'video']]);
+  assert.deepEqual(f.created, []);
+  assert.equal(docs.ambiguousVideo[videoIndex].block_type, 33);
+  assert.equal(docs.ambiguousVideo[videoIndex + 1].file.token, 'uploaded2');
+  assert(!JSON.stringify(docs.ambiguousVideo).includes('在原帖观看'));
+});
+
+test('两份视频文件标识不同时下载比对字节，一致才清理残本', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  for (const identical of [true, false]) {
+    const complete = materializeVideo(videoSource, 'videoComplete');
+    const partialVideo = materializeVideo(videoSource, 'videoUploaded').slice(0, videoIndex + 2);
+    const docs = {
+      goodDoc: complete,
+      badDoc: partialVideo,
+    };
+    const f = setup(docs, { note: videoNote, identical });
+    const result = await f.save(access, async () => assert.fail('不应重新读取视频'));
+    assert.match(result.url, /goodDoc$/);
+    assert.equal(result.reused, true);
+    assert.deepEqual(f.created, []);
+    if (identical) {
+      assert.equal(result.warning, '');
+      assert.deepEqual(f.removed, ['badDoc']);
+    } else {
+      assert.match(result.warning, /视频相同/);
+      assert.deepEqual(f.removed, []);
+      assert('badDoc' in docs);
+    }
+  }
+});
+
+test('完整视频稿升级后，只清理视频字节一致的截断残稿', async () => {
+  const videoIndex = videoSource.videos[0].index;
+  const fallback = feishuVideoLink(videoSource.url, videoSource.videos[0].videoIndex);
+  const fullFallback = [
+    ...videoSource.blocks.slice(0, videoIndex),
+    fallback,
+    ...videoSource.blocks.slice(videoIndex + 1),
+  ];
+  const truncatedNote = {
+    ...videoNote,
+    truncated: true,
+    blocks: videoNote.blocks.slice(0, 2),
+  };
+  const truncated = materializeVideo(feishuDocument(normalize(truncatedNote)), 'truncatedVideo');
+  for (const identical of [true, false]) {
+    const docs = {
+      fullFallback: structuredClone(fullFallback),
+      truncatedDoc: structuredClone(truncated),
+    };
+    const f = setup(docs, {
+      note: videoNote,
+      identical,
+      truncatedDoc: { created_time: '10', modified_time: '11' },
+    });
+    const read = async (index, kind) => {
+      assert.equal(kind, 'video');
+      return { data: mp4.toString('base64'), ext: 'mp4' };
+    };
+    const result = await f.save(access, read);
+    assert.match(result.url, /fullFallback$/);
+    assert.equal(result.missing, 0);
+    assert.equal(docs.fullFallback[videoIndex].block_type, 33);
+    assert.equal(docs.fullFallback[videoIndex + 1].file.token, 'uploaded1');
+    assert(!JSON.stringify(docs.fullFallback).includes('在原帖观看'));
+    if (identical) {
+      assert.equal(result.warning, '');
+      assert.deepEqual(f.removed, ['truncatedDoc']);
+      assert.equal(result.removed, 1);
+    } else {
+      assert.match(result.warning, /视频相同/);
+      assert.deepEqual(f.removed, []);
+      assert('truncatedDoc' in docs);
+    }
+  }
+  const edited = {
+    fullFallback: structuredClone(fullFallback),
+    editedTruncated: [...structuredClone(truncated), text('人工补充')],
+  };
+  const f = setup(edited, {
+    note: videoNote,
+    identical: true,
+    editedTruncated: { created_time: '10', modified_time: '11' },
+  });
+  await f.save(access, async () => ({ data: mp4.toString('base64'), ext: 'mp4' }));
+  assert.deepEqual(f.removed, []);
+  assert('editedTruncated' in edited);
+});
+
+test('完整图文稿升级后，只清理图片字节一致的截断残稿', async () => {
+  const truncatedNote = {
+    ...note,
+    truncated: true,
+    blocks: note.blocks.slice(0, 2),
+  };
+  const truncated = feishuDocument(normalize(truncatedNote)).blocks.map((block) =>
+    block.block_type === 27 ? { ...block, image: { token: 'truncatedImage' } } : block
+  );
+  for (const identical of [true, false]) {
+    const docs = {
+      goodDoc: structuredClone(full),
+      truncatedDoc: structuredClone(truncated),
+    };
+    const f = setup(docs, {
+      note,
+      identical,
+      truncatedDoc: { created_time: '10', modified_time: '11' },
+    });
+    const result = await f.save(access, async () => assert.fail('不应重新读取图片'));
+    assert.match(result.url, /goodDoc$/);
+    assert.equal(result.missing, 0);
+    if (identical) {
+      assert.equal(result.warning, '');
+      assert.deepEqual(f.removed, ['truncatedDoc']);
+      assert.equal(result.removed, 1);
+    } else {
+      assert.match(result.warning, /插图相同/);
+      assert.deepEqual(f.removed, []);
+      assert('truncatedDoc' in docs);
+    }
+  }
+});
+
+test('正文已完整但缺少尾部图片的截断稿，也比对已有图片字节后回收', async () => {
+  const tailNote = {
+    ...note,
+    blocks: [
+      text('完整正文'),
+      { type: 'image', src: 'https://pbs.twimg.com/media/tail-one.jpg' },
+      { type: 'image', src: 'https://pbs.twimg.com/media/tail-two.jpg' },
+    ],
+  };
+  let image = 0;
+  const fullTail = feishuDocument(normalize(tailNote)).blocks.map((block) =>
+    block.block_type === 27 ? { ...block, image: { token: 'keeperImage' + ++image } } : block
+  );
+  const truncated = feishuDocument(
+    normalize({ ...tailNote, truncated: true, blocks: tailNote.blocks.slice(0, 2) })
+  ).blocks.map((block) =>
+    block.block_type === 27 ? { ...block, image: { token: 'truncatedImage' } } : block
+  );
+  for (const identical of [true, false]) {
+    const docs = {
+      goodDoc: structuredClone(fullTail),
+      tailTruncated: structuredClone(truncated),
+    };
+    const f = setup(docs, {
+      note: tailNote,
+      identical,
+      tailTruncated: { created_time: '10', modified_time: '11' },
+    });
+    const result = await f.save(access, async () => assert.fail('不应重新读取图片'));
+    assert.match(result.url, /goodDoc$/);
+    assert.equal(result.missing, 0);
+    if (identical) {
+      assert.equal(result.warning, '');
+      assert.deepEqual(f.removed, ['tailTruncated']);
+    } else {
+      assert.match(result.warning, /插图相同/);
+      assert.deepEqual(f.removed, []);
+      assert('tailTruncated' in docs);
+    }
+  }
+});
+
+test('恢复视频占位失败时同一段未转存视频只计一次', async () => {
+  const unavailable = feishuDocument(normalize(unavailableVideoNote));
+  const docs = { recoverVideo: structuredClone(unavailable.blocks) };
+  const f = setup(docs, {
+    note: unavailableVideoNote,
+    children(args, data) {
+      if (data.children?.some((block) => block.block_type === 23)) return { code: 500 };
+    },
+  });
+  const result = await f.save(access, async () => assert.fail('没有 MP4 不应读取视频'));
+  assert.match(result.url, /recoverVideo$/);
+  assert.equal(result.missing, 1);
+  assert.match(result.warning, /视频/);
+  assert.deepEqual(f.created, []);
 });

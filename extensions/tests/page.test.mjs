@@ -365,6 +365,33 @@ test('后台推送进度会直接更新到主帖按钮，完成后保持后台�
   assert(messages.some((message) => message.kind === 'zy-open-feishu-doc'));
 });
 
+test('未展开的 X 长帖不会把截断正文推送到飞书', async (t) => {
+  const html =
+    '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="tweetText">只显示了第一段…<button data-testid="tweetTextShowMoreLink">Show more</button></div>' +
+    stats() +
+    '</article>';
+  const { doc, frame, messages, press } = await page(
+    t,
+    html,
+    '/writer/status/123',
+    payload,
+    async (message) => {
+      if (message.kind === 'zy-feishu-inline-state') return { configured: true, state: null };
+      return { id: 1 };
+    }
+  );
+  await frame();
+  await tick();
+  const push = doc.querySelector('[data-zy-x-feishu]');
+  assert(push);
+  press('click', push);
+  await tick();
+  assert(!messages.some((message) => message.kind === 'zy-feishu-inline-save'));
+  assert.equal(push.textContent, '展开全文后推送');
+  assert.match(push.title, /显示更多/);
+});
+
 test('未配置飞书时主帖按钮提示配置，后台没有返回时显示重新推送', async (t) => {
   const runtime = async (message) => {
     if (message.kind === 'zy-feishu-inline-state') return { configured: false, state: null };
@@ -442,6 +469,33 @@ test('较晚返回的旧会话状态不会覆盖已经完成的后台推送结�
   resolveState({ configured: true, state: null });
   await tick();
   assert.equal(push.textContent, '已保存到飞书');
+});
+
+test('后台推送有视频或其他媒体未转存时，X 页面按钮不把它误报成缺图', async (t) => {
+  const runtime = (message) => {
+    if (message.kind === 'zy-feishu-inline-state') return Promise.resolve({ configured: true, state: null });
+    if (message.kind === 'zy-feishu-inline-save')
+      return Promise.resolve({
+        kind: 'done',
+        url: 'https://www.feishu.cn/docx/videoFallback123',
+        missing: 1,
+        warning: '部分视频未能转存，已保留原帖链接。',
+      });
+    return Promise.resolve({ id: 1 });
+  };
+  const html =
+    '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
+    '<div data-testid="tweetText">视频回退</div>' + stats() + '</article>';
+  const { doc, frame, press } = await page(t, html, '/writer/status/123', payload, runtime);
+  await frame();
+  const push = doc.querySelector('[data-zy-x-feishu]');
+  assert.match(push.title, /图文或视频/);
+  press('click', push);
+  await tick();
+  assert.equal(push.textContent, '已保存（缺 1 项）');
+  assert.match(push.title, /部分视频未能转存，已保留原帖链接/);
+  assert.match(push.title, /点击打开飞书文档/);
+  assert.doesNotMatch(push.textContent + push.title, /缺图|缺 \d+ 图|张图片/);
 });
 
 test('非 Mac 系统不在 X 主帖显示只能由本机助手完成的飞书按钮', async (t) => {

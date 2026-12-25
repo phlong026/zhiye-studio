@@ -86,7 +86,7 @@ test('行内样式按片段保留，链接只做一次飞书编码，不带入�
   assert(elements.every((e) => e.text_run.content.length));
 });
 
-test('图片索引包含元数据和已拆分的段落，成功不重复原图链接，视频仅链接原帖', () => {
+test('图片索引包含元数据和已拆分的段落，成功不重复原图链接，视频使用文件块占位', () => {
   const input = note([
     paragraph('p', '长'.repeat(5010)),
     { type: 'image', src },
@@ -94,7 +94,7 @@ test('图片索引包含元数据和已拆分的段落，成功不重复原图�
     { type: 'image', src },
     paragraph('p', '结尾'),
   ]);
-  const { blocks, images } = feishuDocument(input);
+  const { blocks, images, videos } = feishuDocument(input);
   const start = blocks.length - 4;
   assert(start > 2);
   assert.deepEqual(images, [
@@ -103,15 +103,63 @@ test('图片索引包含元数据和已拆分的段落，成功不重复原图�
   ]);
   for (const { index } of images) assert.deepEqual(blocks[index], { block_type: 27, image: {} });
   assert.doesNotMatch(JSON.stringify(blocks), /twimg\.com|\.mp4/);
-  const video = blocks[start + 1].text;
-  assert.match(textOf(video), /视频.*原帖/);
-  assert.equal(hrefOf(video.elements[0]), url);
+  assert.deepEqual(blocks[start + 1], { block_type: 23, file: { token: '' } });
+  assert.equal(videos.length, 1);
+  assert.equal(videos[0].index, start + 1);
   assert.equal(textOf(blocks.at(-1).text), '结尾');
   const fallback = feishuImageLink(src);
   assert.equal(fallback.block_type, 2);
   assert.match(textOf(fallback.text), /原图/);
   assert.equal(hrefOf(fallback.text.elements[0]), src);
   assert.doesNotMatch(JSON.stringify(feishuImageLink('https://pbs.twimg.com.evil.invalid/a')), /link|evil/);
+});
+
+test('视频生成飞书文件块占位并保留顺序，没有可用 MP4 时回退原帖', () => {
+  const input = note(
+    [
+      paragraph('p', '前文'),
+      {
+        type: 'video',
+        index: 1,
+        poster: 'https://pbs.twimg.com/ext_tw_video_thumb/77/pu/img/poster.jpg',
+        options: [
+          {
+            url: 'https://video.twimg.com/ext_tw_video/77/pu/vid/avc1/1280x720/高清片段.mp4',
+            width: 1280,
+            height: 720,
+          },
+        ],
+      },
+      { type: 'video', index: 2, poster: '', options: [] },
+      paragraph('p', '后文'),
+    ],
+    { title: '视频样例', videos: 2 }
+  );
+  const { blocks, videos, videoSlots } = feishuDocument(input);
+  const videoIndex = blocks.findIndex((block) => block.block_type === 23);
+  assert(videoIndex > 2);
+  assert.deepEqual(blocks[videoIndex], { block_type: 23, file: { token: '' } });
+  assert.equal(videos.length, 1);
+  assert.equal(videoSlots.length, 2);
+  assert.deepEqual(
+    { index: videos[0].index, videoIndex: videos[0].videoIndex },
+    { index: videoIndex, videoIndex: 1 }
+  );
+  assert.match(videos[0].name, /\.mp4$/);
+  assert.doesNotMatch(videos[0].name, /[\\/:*?"<>|\u0000-\u001f]/);
+  assert.deepEqual(blocks[videoIndex + 1].block_type, 2);
+  assert.deepEqual(
+    videoSlots.map(({ index, videoIndex: ordinal }) => ({ index, ordinal })),
+    [
+      { index: videoIndex, ordinal: 1 },
+      { index: videoIndex + 1, ordinal: 2 },
+    ]
+  );
+  assert.match(videoSlots[1].name, /\.mp4$/);
+  assert.match(textOf(blocks[videoIndex + 1].text), /视频 02.*原帖/);
+  assert.equal(hrefOf(blocks[videoIndex + 1].text.elements[0]), url);
+  assert.equal(textOf(blocks[videoIndex + 2].text), '后文');
+  assert.doesNotMatch(JSON.stringify(blocks), /video\.twimg\.com|\.mp4/);
 });
 
 test('超长文字与多段样式均有界，分块保留组合表情、换行与链接，不丢正文', () => {

@@ -49,6 +49,26 @@ function publicFeishuState(value) {
   return result;
 }
 
+async function completeVideos(note) {
+  if (
+    !note?.videos ||
+    !Array.isArray(note.blocks) ||
+    note.blocks.every((block) => block.type !== 'video' || Zhiye.mp4(block.options?.[0]?.url))
+  ) {
+    return note;
+  }
+  const rows = await publicVideos(note.id);
+  if (!rows.length) return note;
+  return {
+    ...note,
+    blocks: note.blocks.map((block) => {
+      if (block.type !== 'video' || Zhiye.mp4(block.options?.[0]?.url)) return block;
+      const options = Zhiye.matchVideo(rows, block, note.videos);
+      return options.length ? { ...block, options } : block;
+    }),
+  };
+}
+
 function openInlineSettings(sender) {
   const tab = Number.isInteger(sender?.tab?.id) ? '#' + sender.tab.id : '';
   return chrome.tabs.create({ url: chrome.runtime.getURL('reader.html') + '?settings=1' + tab });
@@ -87,7 +107,8 @@ async function saveInline(message, sender) {
     await openInlineSettings(sender).catch(() => {});
     return { kind: 'settings', message: '请先确认飞书账号和文件夹。' };
   }
-  const result = await saveToFeishu({ note, config }, (state) => {
+  const ready = await completeVideos(note);
+  const result = await saveToFeishu({ note: ready, config }, (state) => {
     if (!Number.isInteger(sender?.tab?.id)) return;
     try {
       chrome.tabs
@@ -110,7 +131,9 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id || !msg?.kind) return;
   const page = sender.url?.split('#')[0];
   if (msg.kind === 'zy-feishu-save' && page === chrome.runtime.getURL('reader.html')) {
-    saveToFeishu(msg).then(respond, () => respond({ kind: 'error', message: '无法更新保存状态，请检查飞书文件夹。' }));
+    completeVideos(msg.note)
+      .then((note) => saveToFeishu({ ...msg, note }))
+      .then(respond, () => respond({ kind: 'error', message: '无法更新保存状态，请检查飞书文件夹。' }));
     return true;
   }
   const inline = inlinePage(sender);

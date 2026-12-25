@@ -233,7 +233,7 @@ test('首次只配置文件夹，保存时只发当前预览，关页后完成�
   await tick();
   assert.equal(el('feishuLink').href, documentUrl);
   assert.equal(el('feishuLink').hidden, false);
-  assert.match(el('feishuStatus').textContent, /1 张/);
+  assert.match(el('feishuStatus').textContent, /1 项媒体/);
   assert.doesNotMatch(el('feishuLabel').textContent, /再存一份/);
   el('feishu').click();
   await waitFor(() => connected.length > start + 2);
@@ -506,6 +506,379 @@ test('断开本机助手会取消尚未交付的原图预取且不产生未处�
   assert.deepEqual(unhandled, []);
 });
 
+test('本机助手请求视频时只下载最高清晰度原 MP4 并回传原始字节', async (t) => {
+  const { assistant } = await import('../x-notes/feishu.js');
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const bytes = Uint8Array.from([
+    0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+    0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x32,
+  ]);
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    requested.push(String(url));
+    return new Response(bytes, {
+      status: 200,
+      headers: { 'content-length': String(bytes.length) },
+    });
+  };
+  const video = {
+    id: '132',
+    url: 'https://x.com/a/status/132',
+    title: '视频测试',
+    videos: 1,
+    blocks: [
+      {
+        type: 'video',
+        index: 1,
+        title: '原片',
+        poster: '',
+        options: [
+          {
+            url: 'https://video.twimg.com/ext_tw_video/132/pu/vid/avc1/1920x1080/original.mp4',
+            width: 1920,
+            height: 1080,
+            title: '原片',
+          },
+          {
+            url: 'https://video.twimg.com/ext_tw_video/132/pu/vid/avc1/1280x720/lower.mp4',
+            width: 1280,
+            height: 720,
+            title: '低清',
+          },
+        ],
+      },
+    ],
+  };
+  const start = connected.length;
+  const pending = assistant({
+    kind: 'save',
+    folder: config.folder,
+    account: config.account,
+    note: video,
+    previousUrl: '',
+  });
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  port.onMessage.fire({ kind: 'video', index: 0 });
+  await waitFor(() => port.posted.some((message) => message.kind === 'video'));
+  const message = port.posted.find((item) => item.kind === 'video');
+  assert.deepEqual(requested, [video.blocks[0].options[0].url]);
+  assert.equal(message.media.ext, 'mp4');
+  assert(Buffer.from(message.media.data, 'base64').equals(Buffer.from(bytes)));
+  port.onMessage.fire({ kind: 'done', url: documentUrl, missing: 0 });
+  const result = await pending;
+  assert.equal(result.kind, 'done');
+});
+
+test('超过 20 MB 的 X 视频不会进入本机传输并原位回退原帖', async (t) => {
+  const { assistant } = await import('../x-notes/feishu.js');
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  globalThis.fetch = async () =>
+    new Response(Uint8Array.from([0]), {
+      status: 200,
+      headers: { 'content-length': String(20 * 1024 * 1024 + 1) },
+    });
+  const start = connected.length;
+  const pending = assistant({
+    kind: 'save',
+    folder: config.folder,
+    account: config.account,
+    note: {
+      id: '133',
+      url: 'https://x.com/a/status/133',
+      title: '大视频',
+      videos: 1,
+      blocks: [
+        {
+          type: 'video',
+          index: 1,
+          options: [
+            {
+              url: 'https://video.twimg.com/ext_tw_video/133/pu/vid/avc1/1920x1080/huge.mp4',
+              width: 1920,
+              height: 1080,
+            },
+          ],
+        },
+      ],
+    },
+    previousUrl: '',
+  });
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  port.onMessage.fire({ kind: 'video', index: 0 });
+  await waitFor(() => port.posted.some((message) => message.kind === 'video'));
+  assert.equal(port.posted.find((message) => message.kind === 'video').media, null);
+  port.onMessage.fire({ kind: 'done', url: documentUrl, missing: 1 });
+  const result = await pending;
+  assert.equal(result.kind, 'done');
+  assert.equal(result.missing, 1);
+});
+
+test('页面没有拿到视频直链时，后台保存前从 X 公开信息补全最高清晰度 MP4', async (t) => {
+  localValues['zhiye.feishu'] = config;
+  const previousFetch = globalThis.fetch;
+  const requested = [];
+  globalThis.fetch = async (url) => {
+    requested.push(String(url));
+    return Response.json({
+      id_str: '134',
+      mediaDetails: [
+        {
+          type: 'video',
+          media_url_https: 'https://pbs.twimg.com/ext_tw_video_thumb/134/a.jpg',
+          video_info: {
+            variants: [
+              {
+                url: 'https://video.twimg.com/ext_tw_video/134/pu/vid/avc1/1280x720/lower.mp4',
+                bitrate: 1200000,
+              },
+              {
+                url: 'https://video.twimg.com/ext_tw_video/134/pl/index.m3u8',
+              },
+              {
+                url: 'https://video.twimg.com/ext_tw_video/134/pu/vid/avc1/1920x1080/original.mp4',
+                bitrate: 3200000,
+              },
+            ],
+          },
+        },
+      ],
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const raw = {
+    url: 'https://x.com/a/status/134',
+    id: '134',
+    title: '视频笔记',
+    author: '原作者',
+    handle: '@a',
+    videos: 1,
+    blocks: [
+      { type: 'p', runs: [{ text: '视频说明' }] },
+      {
+        type: 'video',
+        index: 1,
+        title: '',
+        poster: 'https://pbs.twimg.com/ext_tw_video_thumb/134/a.jpg',
+        options: [],
+      },
+    ],
+  };
+  const sender = {
+    id: 'demo',
+    url: raw.url,
+    tab: { id: 83, url: raw.url },
+  };
+  const start = connected.length;
+  const saving = chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note: raw }, sender);
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  const saved = port.posted[0];
+  assert.equal(saved.kind, 'save');
+  assert.equal(
+    saved.note.blocks.find((block) => block.type === 'video').options[0].url,
+    'https://video.twimg.com/ext_tw_video/134/pu/vid/avc1/1920x1080/original.mp4'
+  );
+  assert.equal(requested.length, 1);
+  assert.match(requested[0], /cdn\.syndication\.twimg\.com\/tweet-result/);
+  assert.match(requested[0], /features=/);
+  port.onMessage.fire({ kind: 'done', url: documentUrl });
+  const result = await saving;
+  assert.equal(result.kind, 'done');
+  assert.equal(result.url, documentUrl);
+});
+
+test('X 公开嵌入接口拒绝时改用 FixTweet 的公开视频地址，仍核对原帖编号', async (t) => {
+  const { publicVideos } = await import('../x-notes/public-video.js');
+  const previousFetch = globalThis.fetch;
+  const low = 'https://video.twimg.com/ext_tw_video/137/vid/640x360/low.mp4?tag=12';
+  const high = 'https://video.twimg.com/ext_tw_video/137/vid/1920x1080/high.mp4?tag=12';
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const requested = [];
+  globalThis.fetch = async (input, options) => {
+    const url = input instanceof URL ? input : new URL(String(input));
+    requested.push(url.href);
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.referrerPolicy, 'no-referrer');
+    if (url.hostname === 'cdn.syndication.twimg.com') {
+      return new Response('{"error":"Forbidden."}', { status: 403 });
+    }
+    assert.equal(url.origin, 'https://api.fxtwitter.com');
+    assert.equal(url.pathname, '/status/137');
+    return Response.json({
+      code: 200,
+      tweet: {
+        id: '137',
+        media: {
+          videos: [
+            {
+              thumbnail_url: 'https://pbs.twimg.com/ext_tw_video_thumb/137/a.jpg',
+              variants: [
+                { content_type: 'video/mp4', bitrate: 832000, url: low },
+                { content_type: 'application/x-mpegURL', url: high.replace('.mp4', '.m3u8') },
+                { content_type: 'video/mp4', bitrate: 2176000, url: high },
+              ],
+            },
+          ],
+        },
+      },
+    });
+  };
+  const rows = await publicVideos('137');
+  assert.equal(requested.length, 2);
+  assert.match(requested[0], /cdn\.syndication\.twimg\.com\/tweet-result/);
+  assert.equal(requested[1], 'https://api.fxtwitter.com/status/137');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].poster, 'https://pbs.twimg.com/ext_tw_video_thumb/137/a.jpg');
+  assert.deepEqual(
+    Zhiye.matchVideo(rows, { index: 1, poster: 'https://pbs.twimg.com/ext_tw_video_thumb/137/a.jpg' }, 1).map(
+      (option) => option.width
+    ),
+    [1920, 640]
+  );
+});
+
+test('FixTweet 返回其他帖子或没有可用视频时不补入当前帖子', async (t) => {
+  const { publicVideos } = await import('../x-notes/public-video.js');
+  const previousFetch = globalThis.fetch;
+  const low = 'https://video.twimg.com/ext_tw_video/138/vid/640x360/low.mp4?tag=12';
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  globalThis.fetch = async (input) => {
+    const url = input instanceof URL ? input : new URL(String(input));
+    if (url.hostname === 'cdn.syndication.twimg.com') return new Response('{"error":"Forbidden."}', { status: 403 });
+    return Response.json({ tweet: { id: '999', media: { videos: [{ url: low }] } } });
+  };
+  assert.deepEqual(await publicVideos('138'), []);
+  globalThis.fetch = async (input) => {
+    const url = input instanceof URL ? input : new URL(String(input));
+    if (url.hostname === 'cdn.syndication.twimg.com') return new Response('{"error":"Forbidden."}', { status: 403 });
+    return Response.json({ tweet: { id: '139', media: { videos: [] } } });
+  };
+  assert.deepEqual(await publicVideos('139'), []);
+});
+
+test('公开视频补查在缺少长度头时也按实际字节限流，不解析超限响应', async (t) => {
+  const { publicVideos } = await import('../x-notes/public-video.js');
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const encoded = new TextEncoder().encode(
+    JSON.stringify({
+      id_str: '135',
+      pad: 'x'.repeat(3_000_100),
+      mediaDetails: [
+        {
+          type: 'video',
+          video_info: {
+            variants: [
+              {
+                url: 'https://video.twimg.com/ext_tw_video/135/pu/vid/avc1/1920x1080/original.mp4',
+              },
+            ],
+          },
+        },
+      ],
+    })
+  );
+  let offset = 0,
+    canceled = false;
+  globalThis.fetch = async () => ({
+    ok: true,
+    headers: { get: () => null },
+    body: {
+      getReader() {
+        return {
+          async read() {
+            if (offset >= encoded.length) return { done: true };
+            const value = encoded.slice(offset, (offset += 65536));
+            return { done: false, value };
+          },
+          async cancel() {
+            canceled = true;
+          },
+        };
+      },
+    },
+    json: async () => JSON.parse(new TextDecoder().decode(encoded)),
+  });
+  assert.deepEqual(await publicVideos('135'), []);
+  assert.equal(canceled, true);
+});
+
+test('阅读页在视频公开补查完成前不会抢先保存回退链接', async (t) => {
+  const previousFetch = globalThis.fetch;
+  let release, requested = false;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  globalThis.fetch = async () => {
+    requested = true;
+    await gate;
+    return Response.json({
+      id_str: '136',
+      mediaDetails: [
+        {
+          type: 'video',
+          video_info: {
+            variants: [
+              {
+                url: 'https://video.twimg.com/ext_tw_video/136/pu/vid/avc1/1920x1080/original.mp4',
+                bitrate: 3200000,
+              },
+            ],
+          },
+        },
+      ],
+    });
+  };
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const raw = {
+    url: 'https://x.com/a/status/136',
+    id: '136',
+    title: '即时保存视频',
+    videos: 1,
+    blocks: [
+      { type: 'p', runs: [{ text: '说明' }] },
+      {
+        type: 'video',
+        index: 1,
+        title: '',
+        poster: '',
+        options: [],
+      },
+    ],
+  };
+  const start = connected.length;
+  const saving = chrome.runtime.__send({ kind: 'zy-feishu-save', note: raw, config }, { id: 'demo', url: reader });
+  await waitFor(() => requested);
+  assert.equal(connected.length, start);
+  release();
+  await waitFor(() => connected.length > start);
+  const port = connected.at(-1);
+  assert.equal(
+    port.posted[0].note.blocks.find((block) => block.type === 'video').options[0].url,
+    'https://video.twimg.com/ext_tw_video/136/pu/vid/avc1/1920x1080/original.mp4'
+  );
+  port.onMessage.fire({ kind: 'done', url: documentUrl });
+  assert.equal((await saving).kind, 'done');
+});
+
 test('X 首页信息流可为不同主帖后台保存并各自恢复状态', async () => {
   localValues['zhiye.feishu'] = config;
   const home = { id: 'demo', url: 'https://x.com/home', tab: { id: 81, url: 'https://x.com/home' } };
@@ -592,4 +965,35 @@ test('首页信息流只接受 X 页面发来的合法主帖，状态查询要�
   assert.equal(opened[0].url, documentUrl);
   assert((await chrome.runtime.__send({ kind: 'zy-open-feishu-doc', url: 'https://evil.example/docx/a' }, home)).error);
   assert.equal(opened.length, 1);
+});
+
+test('预览页不会连接飞书保存未展开的截断正文', async (t) => {
+  const html = readFileSync(new URL('../x-notes/reader.html', import.meta.url), 'utf8');
+  const w = new JSDOM(html, { url: reader.replace('#42', '?truncated#42'), pretendToBeVisual: true }).window;
+  t.after(() => w.close());
+  const storage = new Map();
+  Object.defineProperty(w, 'localStorage', {
+    value: {
+      getItem: (k) => storage.get(k),
+      setItem: (k, v) => storage.set(k, v),
+      removeItem: (k) => storage.delete(k),
+    },
+  });
+  w.scrollTo = () => {};
+  Object.assign(globalThis, { window: w, document: w.document, Option: w.Option, location: w.location });
+  const realSend = chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage = async () => ({
+    notes: [{ ...note, truncated: true }],
+  });
+  t.after(() => {
+    chrome.tabs.sendMessage = realSend;
+  });
+  await import('../x-notes/reader.js?feishu-truncated');
+  await tick();
+  localValues['zhiye.feishu'] = config;
+  const start = connected.length;
+  document.getElementById('feishu').click();
+  await tick();
+  assert.equal(connected.length, start);
+  assert.match(document.getElementById('feishuStatus').textContent, /展开全文/);
 });

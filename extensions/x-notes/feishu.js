@@ -5,22 +5,37 @@ const host = 'cn.zhiye.feishu';
 export const jobKey = (config, note) => 'feishu:' + config.account + ':' + config.folder + ':' + note.id;
 export const docLink = (url) => (/^https:\/\/www\.feishu\.cn\/docx\/[A-Za-z0-9]+$/.test(url) ? url : '');
 
+function encode(bytes) {
+  let encoded = '';
+  // All but the final chunk must be a multiple of 3 to avoid Base64 padding.
+  for (let i = 0; i < bytes.length; i += 24576) {
+    encoded += btoa(String.fromCharCode(...bytes.subarray(i, i + 24576)));
+  }
+  return encoded;
+}
+
 async function photo(src, signal) {
   for (const url of new Set([Zhiye.original(src), src])) {
     try {
       const { data, ext } = await fetchAsset(url, false, signal, 20 * 1024 * 1024, () => {});
       const bytes = new Uint8Array(await data.arrayBuffer());
-      let encoded = '';
-      // All but the final chunk must be a multiple of 3 to avoid Base64 padding.
-      for (let i = 0; i < bytes.length; i += 24576) {
-        encoded += btoa(String.fromCharCode(...bytes.subarray(i, i + 24576)));
-      }
-      return { data: encoded, ext };
+      return { data: encode(bytes), ext };
     } catch {
       if (signal.aborted) return null;
     } // Try the preview image before retaining its link.
   }
   return null;
+}
+
+async function video(url, signal, alive) {
+  try {
+    const { data, ext } = await fetchAsset(url, true, signal, 20 * 1024 * 1024, () => alive());
+    if (ext !== 'mp4') return null;
+    const bytes = new Uint8Array(await data.arrayBuffer());
+    return { data: encode(bytes), ext };
+  } catch {
+    return null;
+  }
 }
 
 // Only extension pages and the service worker can open native ports.
@@ -32,7 +47,11 @@ export function assistant(request, progress = () => {}) {
       stopped = false;
     const controller = new AbortController();
     const images = request.note?.blocks.filter((b) => b.type === 'image') || [];
+    const videos = (request.note?.blocks || [])
+      .filter((b) => b.type === 'video' && Zhiye.mp4(b.options?.[0]?.url))
+      .map((b) => Zhiye.mp4(b.options[0].url));
     const photos = new Map();
+    const videoDownloads = new Map();
     const photoWindow = 3;
     let photoStarted = false,
       nextPhoto = 0;
@@ -40,6 +59,12 @@ export function assistant(request, progress = () => {}) {
       if (!Number.isInteger(index) || index < 0 || index >= images.length) return Promise.resolve(null);
       if (!photos.has(index)) photos.set(index, photo(images[index].src, controller.signal));
       return photos.get(index);
+    }
+    function getVideo(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= videos.length) return Promise.resolve(null);
+      if (!videoDownloads.has(index))
+        videoDownloads.set(index, video(videos[index], controller.signal, resetTimer));
+      return videoDownloads.get(index);
     }
     // Download a small look-ahead window while the native helper uploads the current image.
     function prefetchAround(index) {
@@ -58,6 +83,7 @@ export function assistant(request, progress = () => {}) {
       controller.abort();
       port?.disconnect();
       photos.clear();
+      videoDownloads.clear();
       resolve(result);
     }
     function fail() {
@@ -103,6 +129,13 @@ export function assistant(request, progress = () => {}) {
             port.postMessage({ kind: 'photo', media });
             photos.delete(index);
             prefetchAround(index + 1);
+          } else if (msg.kind === 'video' && request.kind === 'save') {
+            const index = Number(msg.index);
+            if (!Number.isInteger(index) || !videos[index]) return fail();
+            const media = await getVideo(index);
+            if (stopped) return;
+            port.postMessage({ kind: 'video', media });
+            videoDownloads.delete(index);
           } else if (msg.kind === 'progress') {
             url = docLink(msg.url) || url;
             progress({ kind: 'progress', message: msg.message, url });

@@ -24,10 +24,17 @@ await import('../x-notes/worker.js');
 function send(message, url) {
   return new Promise((resolve) => worker(message, { id, url }, resolve));
 }
-test('MV3 只申请下载、任务状态、本机助手和媒体域权限，安装文件齐全，工具栏打开对应的阅读页', () => {
+test('MV3 只申请下载、任务状态、本机助手和必要媒体查询域权限，安装文件齐全，工具栏打开对应的阅读页', () => {
   assert.equal(manifest.manifest_version, 3);
   assert.deepEqual(manifest.permissions, ['downloads', 'storage', 'nativeMessaging']);
-  for (const url of manifest.host_permissions) assert.match(url, /^https:\/\/(video(-s)?|pbs|cdn\.syndication)\.twimg\.com\/\*$/);
+  assert.deepEqual([...manifest.host_permissions].sort(), [
+    'https://api.fxtwitter.com/*',
+    'https://cdn.syndication.twimg.com/*',
+    'https://pbs.twimg.com/*',
+    'https://video-s.twimg.com/*',
+    'https://video.twimg.com/*',
+  ]);
+  assert.match(manifest.content_security_policy.extension_pages, /connect-src[^;]*https:\/\/api\.fxtwitter\.com/);
   for (const file of [manifest.background.service_worker, ...Object.values(manifest.icons),
     ...manifest.content_scripts.flatMap((s) => [...s.js, ...(s.css || [])])]) assert(load(file).length);
   action({ id: 19 });

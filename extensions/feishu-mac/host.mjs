@@ -82,10 +82,11 @@ async function* messages() {
   }
 }
 const incoming = messages();
-async function readImage(index) {
-  send({ kind: 'image', index });
+async function readImage(index, kind = 'image') {
+  const video = kind === 'video';
+  send({ kind: video ? 'video' : 'image', index });
   const { value } = await incoming.next();
-  if (value?.kind !== 'photo') throw new Error('图片传输中断');
+  if (value?.kind !== (video ? 'video' : 'photo')) throw new Error(video ? '视频传输中断' : '图片传输中断');
   return value.media;
 }
 

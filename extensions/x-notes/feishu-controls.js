@@ -58,7 +58,7 @@ export function feishuControls() {
     status.classList.toggle('problem', failed || !!state?.missing);
     status.textContent = done
       ? state.missing
-        ? '已保存，' + state.missing + ' 张图片改为原图链接。'
+        ? '已保存，' + state.missing + ' 项媒体未能转存，已保留原链接。'
         : state.reused
           ? '已有完整文档，已直接使用。'
           : state.resumed
@@ -192,6 +192,10 @@ export function feishuControls() {
   button.onclick = async () => {
     if (!config) return settings();
     if (button.disabled || !note) return;
+    if (note.truncated) {
+      render({ kind: 'error', message: '原帖正文尚未完全展开，请先展开全文并重新读取。' });
+      return;
+    }
     const target = key;
     revision++;
     render({ kind: 'progress', message: '正在连接飞书…' });
