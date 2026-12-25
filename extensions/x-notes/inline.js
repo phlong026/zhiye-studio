@@ -160,7 +160,7 @@
     else delete btn.dataset.state;
     label.textContent = text;
     btn.title = title;
-    const link = docLink(state?.url);
+    const link = kind === 'progress' ? '' : docLink(state?.url);
     open.hidden = !link;
     stopPolling();
     if (kind === 'progress' && !feishu.busy) {
@@ -262,7 +262,7 @@
 
   async function openFeishu() {
     const current = feishu;
-    const url = docLink(current?.state?.url);
+    const url = current?.state?.kind === 'progress' ? '' : docLink(current?.state?.url);
     if (!current || !url) return;
     try {
       const result = await chrome.runtime.sendMessage({ kind: 'zy-open-feishu-doc', url });

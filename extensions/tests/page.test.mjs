@@ -332,7 +332,7 @@ test('后台推送进度会直接更新到主帖按钮，完成后保持后台�
   };
   const html = '<article><div data-testid="User-Name"><a href="/writer">编辑小周</a></div>' +
     '<div data-testid="tweetText">等待后台保存</div>' + stats() + '</article>';
-  const { doc, frame, receive } = await page(t, html, '/writer/status/123', payload, runtime);
+  const { doc, frame, messages, receive, press } = await page(t, html, '/writer/status/123', payload, runtime);
   await frame();
   await tick();
   const push = doc.querySelector('[data-zy-x-feishu]');
@@ -346,8 +346,11 @@ test('后台推送进度会直接更新到主帖按钮，完成后保持后台�
     id: '123',
     state: { kind: 'progress', message: '正在上传飞书 3 / 8…', url: 'https://www.feishu.cn/docx/partialDoc123' },
   });
-  assert.equal(open.hidden, false);
+  assert.equal(open.hidden, true);
   assert.equal(open.hasAttribute('href'), false);
+  press('click', open);
+  await tick();
+  assert(!messages.some((message) => message.kind === 'zy-open-feishu-doc'));
   receive({
     kind: 'zy-feishu-state',
     id: '123',
@@ -357,6 +360,9 @@ test('后台推送进度会直接更新到主帖按钮，完成后保持后台�
   assert.equal(push.disabled, false);
   assert.equal(open.hidden, false);
   assert.equal(open.hasAttribute('href'), false);
+  press('click', open);
+  await tick();
+  assert(messages.some((message) => message.kind === 'zy-open-feishu-doc'));
 });
 
 test('未配置飞书时主帖按钮提示配置，后台没有返回时显示重新推送', async (t) => {
