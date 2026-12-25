@@ -172,4 +172,34 @@ button[data-zy-x-download]:disabled { cursor: default; }
   [data-zy-x-slot] button[data-zy-x-feishu-open] { padding-inline: 7px; font-size: 12px; }
 }
 
+/* Timeline feed: one independent row per top-level post above X's action bar. */
+[data-zy-x-slot][data-zy-x-feed] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: initial;
+  margin: 6px 0 2px;
+  margin-inline-start: 0;
+  vertical-align: baseline;
+}
+[data-zy-x-slot][data-zy-x-feed] button[data-zy-x-feishu],
+[data-zy-x-slot][data-zy-x-feed] button[data-zy-x-feishu-open] {
+  min-height: 28px;
+  padding-inline: 12px;
+}
+@media (max-width: 520px) {
+  [data-zy-x-slot][data-zy-x-feed] {
+    gap: 5px;
+    margin: 5px 0 1px;
+    margin-inline-start: 0;
+  }
+  [data-zy-x-slot][data-zy-x-feed] button[data-zy-x-feishu],
+  [data-zy-x-slot][data-zy-x-feed] button[data-zy-x-feishu-open] {
+    padding-inline: 9px;
+    font-size: 12px;
+  }
+}
+
 button[data-zy-x-download][data-zy-x-after] { position: static !important; margin: 4px 0 10px; }

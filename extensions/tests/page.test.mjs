@@ -459,3 +459,173 @@ test('非 Mac 系统不在 X 主帖显示只能由本机助手完成的飞书按
   await tick();
   assert.equal(doc.querySelector('[data-zy-x-feishu]'), null);
 });
+
+const feedActions = '<div role="group" class="feed-actions">' +
+  '<button data-testid="reply">Reply</button><button data-testid="retweet">Repost</button>' +
+  '<button data-testid="like">Like</button><button data-testid="bookmark">Bookmark</button>' +
+  '<button aria-label="Share">Share</button></div>';
+const feedPost = (id, body) =>
+  '<article data-testid="tweet"><div data-testid="User-Name">' +
+  '<a href="/writer">编辑小周</a><span>@writer</span>' +
+  '<a href="/writer/status/' + id + '"><time datetime="2026-12-25T00:00:00Z">1h</time></a></div>' +
+  body + feedActions + '</article>';
+
+test('首页信息流每条顶层主帖独立推送并显示打开飞书文档入口', async (t) => {
+  const states = new Map();
+  const opens = [];
+  const saved = [];
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state') {
+      assert.match(message.id, /^\d+$/);
+      assert.equal(message.url, 'https://x.com/writer/status/' + message.id);
+      return { configured: true, state: states.get(message.id) || null };
+    }
+    if (message.kind === 'zy-feishu-inline-save') {
+      saved.push(message.note);
+      const url = 'https://www.feishu.cn/docx/doc' + message.note.id;
+      states.set(message.note.id, { kind: 'done', url });
+      return { kind: 'done', url, missing: 0 };
+    }
+    if (message.kind === 'zy-open-feishu-doc') {
+      opens.push(message.url);
+      return { ok: true };
+    }
+    return { id: 1 };
+  };
+  const html =
+    feedPost('123', '<div data-testid="tweetText">主帖一</div>' + photo +
+      '<div data-testid="quoteTweet">' + feedPost('456', '<div data-testid="tweetText">引用帖</div>') + '</div>') +
+    '<div data-testid="placementTracking">' + feedPost('789', '<div data-testid="tweetText">广告帖</div>') + '</div>' +
+    feedPost('124', '<div data-testid="tweetText">主帖二</div>');
+  const { doc, frame, press, messages } = await page(t, html, '/home', payload, runtime);
+  await frame();
+  await tick();
+  const articles = [...doc.querySelectorAll('article[data-testid="tweet"]')].filter(
+    (el) => !el.parentElement.closest('article,[data-testid="placementTracking"]')
+  );
+  assert.equal(articles.length, 2);
+  assert.equal(doc.querySelectorAll('[data-zy-x-slot]').length, 2);
+  assert.equal(doc.querySelectorAll('[data-zy-x-feishu]').length, 2);
+  for (const article of articles) {
+    const slot = article.querySelector('[data-zy-x-slot]');
+    const actions = [...article.querySelectorAll('.feed-actions')].find((el) => el.closest('article') === article);
+    assert.equal(slot.hasAttribute('data-zy-x-feed'), true);
+    assert.equal(slot.nextElementSibling, actions);
+    assert.equal(slot.firstElementChild, article.querySelector('[data-zy-x-feishu]'));
+    assert.equal(slot.lastElementChild, article.querySelector('[data-zy-x-feishu-open]'));
+  }
+  const push = articles.map((el) => el.querySelector('[data-zy-x-feishu]'));
+  const open = articles.map((el) => el.querySelector('[data-zy-x-feishu-open]'));
+  assert.deepEqual(push.map((el) => el.textContent), ['推送到飞书', '推送到飞书']);
+  assert.deepEqual(open.map((el) => el.hidden), [true, true]);
+
+  press('click', push[0]);
+  await tick();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].id, '123');
+  assert.equal(saved[0].url, 'https://x.com/writer/status/123');
+  assert.deepEqual([...saved[0].blocks].map((block) => block.type), ['p', 'image']);
+  assert.equal(push[0].textContent, '已保存到飞书');
+  assert.equal(open[0].hidden, false);
+  assert.equal(push[1].textContent, '推送到飞书');
+  assert.equal(open[1].hidden, true);
+
+  press('click', open[0]);
+  await tick();
+  assert.deepEqual(opens, ['https://www.feishu.cn/docx/doc123']);
+  press('click', push[1]);
+  await tick();
+  assert.equal(saved.length, 2);
+  assert.equal(saved[1].id, '124');
+  assert.equal(push[1].textContent, '已保存到飞书');
+  assert.equal(open[1].hidden, false);
+  assert.equal(open[0].hidden, false);
+  press('click', open[1]);
+  await tick();
+  assert.deepEqual(opens, ['https://www.feishu.cn/docx/doc123', 'https://www.feishu.cn/docx/doc124']);
+  assert.equal(messages.filter((message) => message.kind === 'zy-feishu-inline-save').length, 2);
+});
+
+test('首页信息流按帖子编号更新进度，完成后只给对应主帖显示打开入口', async (t) => {
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state') {
+      return {
+        configured: true,
+        state:
+          message.id === '123'
+            ? {
+                kind: 'progress',
+                message: '正在上传飞书 3 / 8…',
+                url: 'https://www.feishu.cn/docx/partialDoc123',
+              }
+            : null,
+      };
+    }
+    return { id: 1 };
+  };
+  const html =
+    feedPost('123', '<div data-testid="tweetText">正在保存的帖子</div>') +
+    feedPost('124', '<div data-testid="tweetText">未保存的帖子</div>');
+  const { doc, frame, receive, press, messages } = await page(t, html, '/home', payload, runtime);
+  await frame();
+  await tick();
+  const [first, second] = [...doc.querySelectorAll('article[data-testid="tweet"]')];
+  const push1 = first.querySelector('[data-zy-x-feishu]');
+  const open1 = first.querySelector('[data-zy-x-feishu-open]');
+  const push2 = second.querySelector('[data-zy-x-feishu]');
+  const open2 = second.querySelector('[data-zy-x-feishu-open]');
+  assert.equal(push1.textContent, '正在推送 3/8');
+  assert.equal(push1.disabled, true);
+  assert.equal(open1.hidden, true);
+  assert.equal(push2.textContent, '推送到飞书');
+  assert.equal(open2.hidden, true);
+
+  receive({
+    kind: 'zy-feishu-state',
+    id: '123',
+    state: { kind: 'progress', message: '正在上传飞书 4 / 8…', url: 'https://www.feishu.cn/docx/partialDoc123' },
+  });
+  assert.equal(push1.textContent, '正在推送 4/8');
+  assert.equal(open1.hidden, true);
+  receive({ kind: 'zy-feishu-state', id: '124', state: { kind: 'done', url: 'https://www.feishu.cn/docx/doc124' } });
+  assert.equal(push2.textContent, '已保存到飞书');
+  assert.equal(open2.hidden, false);
+  assert.equal(push1.textContent, '正在推送 4/8');
+  assert.equal(open1.hidden, true);
+  receive({ kind: 'zy-feishu-state', id: '123', state: { kind: 'done', url: 'https://www.feishu.cn/docx/doc123' } });
+  assert.equal(push1.textContent, '已保存到飞书');
+  assert.equal(open1.hidden, false);
+  receive({ kind: 'zy-feishu-state', id: '123', state: { kind: 'progress', message: '正在上传飞书 5 / 8…' } });
+  assert.equal(push1.textContent, '已保存到飞书');
+  assert.equal(open1.hidden, false);
+  press('click', open1);
+  await tick();
+  press('click', open2);
+  await tick();
+  assert.deepEqual(
+    messages.filter((message) => message.kind === 'zy-open-feishu-doc').map((message) => message.url),
+    ['https://www.feishu.cn/docx/doc123', 'https://www.feishu.cn/docx/doc124']
+  );
+});
+
+test('首页主帖重绘后仍为每条帖子保留唯一飞书入口', async (t) => {
+  const runtime = async (message) => {
+    if (message.kind === 'zy-feishu-inline-state') return { configured: true, state: null };
+    return { id: 1 };
+  };
+  const html =
+    feedPost('123', '<div data-testid="tweetText">第一条</div>') +
+    feedPost('124', '<div data-testid="tweetText">第二条</div>');
+  const { doc, frame } = await page(t, html, '/home', payload, runtime);
+  await frame();
+  await tick();
+  const first = doc.querySelector('article[data-testid="tweet"]');
+  assert.equal(doc.querySelectorAll('[data-zy-x-slot]').length, 2);
+  first.querySelector('[data-zy-x-slot]').remove();
+  await frame();
+  await tick();
+  assert.equal(doc.querySelectorAll('[data-zy-x-slot]').length, 2);
+  assert.equal(first.querySelectorAll('[data-zy-x-feishu]').length, 1);
+  assert.equal(first.querySelectorAll('[data-zy-x-feishu-open]').length, 1);
+  assert.equal(first.querySelector('[data-zy-x-slot]').nextElementSibling, first.querySelector('.feed-actions'));
+});

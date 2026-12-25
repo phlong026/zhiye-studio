@@ -124,6 +124,42 @@
     }
     return null;
   }
+  function actionBar(root) {
+    let best = null;
+    let buttons = 0;
+    for (const group of own(root, '[role="group"]')) {
+      if (group.closest('[data-testid="tweetPhoto"],[data-testid="videoPlayer"],[data-testid="videoComponent"],figure')) continue;
+      const count = group.querySelectorAll('button,[role="button"]').length;
+      if (count >= 3 && count > buttons) {
+        best = group;
+        buttons = count;
+      }
+    }
+    return best;
+  }
+  function feedPlacements() {
+    if (route() || /^\/(?:messages|i\/chat)(?:\/|$)/.test(location.pathname)) return [];
+    const area = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector('main') || document;
+    const placements = [];
+    const seen = new Set();
+    for (const root of area.querySelectorAll(POST)) {
+      if (root.parentElement?.closest('article,' + QUOTE + ',[data-testid="placementTracking"],[role="dialog"]')) continue;
+      const url = postLink(root);
+      const id = pathId(url);
+      if (!id || seen.has(id) || !Zhiye.xPage.test(url)) continue;
+      const actions = actionBar(root);
+      if (!actions?.parentElement) continue;
+      seen.add(id);
+      placements.push({ id, url, root, actions, row: actions.parentElement });
+    }
+    return placements;
+  }
+  function readPost(root) {
+    if (!root?.isConnected) return null;
+    if (!route() && root.closest('[data-testid="placementTracking"],[role="dialog"]')) return null;
+    const note = collect(root);
+    return note.blocks.length && note.url ? note : null;
+  }
   function resolveButton(box) {
     const player = playerRoot(box);
     if (!player) return null;
@@ -271,7 +307,9 @@
     }
     return roots.map((root) => collect(root)).filter((note) => note.blocks.length && note.url);
   }
-  globalThis.ZhiyeCapture = Object.freeze({ readPage, playerBox, playerRoot, resolveButton, detailPlacement, PLAYER });
+  globalThis.ZhiyeCapture = Object.freeze({
+    readPage, readPost, playerBox, playerRoot, resolveButton, detailPlacement, feedPlacements, PLAYER,
+  });
   chrome.runtime.onMessage.addListener((msg, sender, respond) => {
     if (msg?.kind !== 'zy-read' || sender.id !== chrome.runtime.id) return;
     try { respond({ notes: readPage() }); }

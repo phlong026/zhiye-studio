@@ -1,7 +1,9 @@
 (() => {
-  const { PLAYER, playerBox, playerRoot, resolveButton, detailPlacement } = ZhiyeCapture;
+  const { PLAYER, playerBox, playerRoot, resolveButton, detailPlacement, feedPlacements, readPost } = ZhiyeCapture;
   const buttons = new WeakMap();
   const controls = new Map();
+  const feishuOwners = new WeakMap();
+  const feishus = new Map();
   const badge = '下载视频';
   const feishuBadge = '推送到飞书';
   const feishuOpenLabel = '打开飞书文档';
@@ -11,8 +13,6 @@
     ? /^Mac/i.test(platform)
     : /Macintosh|Mac OS X|darwin/i.test(navigator.userAgent || '');
   const noPosts = () => /^\/(?:messages|i\/chat)(?:\/|$)/.test(location.pathname);
-  let feishu = null;
-  let pollTimer = 0;
   let recognized = null;
   let slot;
   let scheduled = false;
@@ -67,7 +67,7 @@
     } else parent.append(btn);
   }
 
-  function createFeishu(note, row) {
+  function createFeishu(note, placement) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.dataset.zyXFeishu = '';
@@ -84,32 +84,45 @@
     open.hidden = true;
     open.title = '在新标签页打开这篇飞书文档';
     open.prepend(icon('M14 4h6v6m0-6-9 9M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5'));
-    feishu = {
+    const controller = {
       btn,
       label,
       open,
-      id: note.id,
+      id: String(note.id),
       url: note.url,
-      row,
+      kind: placement.kind,
+      root: placement.root,
+      actions: placement.actions || null,
+      row: placement.row || null,
+      slot: placement.slot,
       busy: false,
       finished: false,
       state: null,
       version: 0,
+      pollTimer: 0,
     };
-    slot.append(btn, open);
-    refreshFeishuState();
+    feishuOwners.set(btn, controller);
+    feishuOwners.set(open, controller);
+    controller.slot.append(btn, open);
+    feishus.set(controller.id, controller);
+    refreshFeishuState(controller);
+    return controller;
   }
 
-  function stopPolling() {
-    clearTimeout(pollTimer);
-    pollTimer = 0;
+  function destroyFeishu(controller) {
+    if (!controller || feishus.get(controller.id) !== controller) return;
+    clearTimeout(controller.pollTimer);
+    controller.pollTimer = 0;
+    controller.btn.remove();
+    controller.open.remove();
+    if (controller.kind === 'feed') controller.slot.remove();
+    feishus.delete(controller.id);
   }
 
-  function closeFeishu() {
-    stopPolling();
-    feishu?.btn.remove();
-    feishu?.open.remove();
-    feishu = null;
+  function closeDetailFeishu() {
+    for (const controller of [...feishus.values()]) {
+      if (controller.kind === 'detail') destroyFeishu(controller);
+    }
   }
 
   function progressLabel(message) {
@@ -121,9 +134,9 @@
     return '正在推送到飞书';
   }
 
-  function renderFeishu(state) {
-    if (!feishu) return;
-    const { btn, label, open } = feishu;
+  function renderFeishu(controller, state) {
+    if (!controller || feishus.get(controller.id) !== controller) return;
+    const { btn, label, open } = controller;
     const kind = state?.kind;
     let text = feishuBadge;
     let title = '将当前 X 主帖和图片保存到已配置的飞书文件夹';
@@ -151,9 +164,9 @@
       if (state.url) title += '。重试会先核对并复用上次创建的文档。';
       mode = 'error';
     }
-    feishu.state = state;
-    feishu.version++;
-    btn.disabled = !!feishu.busy || kind === 'progress';
+    controller.state = state;
+    controller.version++;
+    btn.disabled = !!controller.busy || kind === 'progress';
     if (kind === 'progress') btn.setAttribute('aria-busy', 'true');
     else btn.removeAttribute('aria-busy');
     if (mode) btn.dataset.state = mode;
@@ -162,31 +175,35 @@
     btn.title = title;
     const link = kind === 'progress' ? '' : docLink(state?.url);
     open.hidden = !link;
-    stopPolling();
-    if (kind === 'progress' && !feishu.busy) {
-      pollTimer = setTimeout(() => {
-        pollTimer = 0;
-        refreshFeishuState();
+    clearTimeout(controller.pollTimer);
+    controller.pollTimer = 0;
+    if (kind === 'progress' && !controller.busy) {
+      controller.pollTimer = setTimeout(() => {
+        controller.pollTimer = 0;
+        refreshFeishuState(controller);
       }, 1800);
     }
   }
 
-  async function refreshFeishuState() {
-    const current = feishu;
-    if (!current) return;
+  async function refreshFeishuState(current) {
+    if (!current || feishus.get(current.id) !== current) return;
     const version = current.version;
     try {
-      const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-inline-state' });
-      if (current !== feishu || current.busy || current.finished || current.version !== version) return;
-      if (result?.configured === false) renderFeishu({ kind: 'setup' });
-      else renderFeishu(result?.state || null);
+      const result = await chrome.runtime.sendMessage({
+        kind: 'zy-feishu-inline-state',
+        id: current.id,
+        url: current.url,
+      });
+      if (feishus.get(current.id) !== current || current.busy || current.finished || current.version !== version) return;
+      if (result?.configured === false) renderFeishu(current, { kind: 'setup' });
+      else renderFeishu(current, result?.state || null);
     } catch {
-      if (current !== feishu || current.busy || current.finished || current.version !== version) return;
-      if (!current.state) renderFeishu({ kind: 'error', message: '读取不到飞书配置，请刷新原帖后重试。' });
+      if (feishus.get(current.id) !== current || current.busy || current.finished || current.version !== version) return;
+      if (!current.state) renderFeishu(current, { kind: 'error', message: '读取不到飞书配置，请刷新原帖后重试。' });
       else if (current.state.kind === 'progress') {
-        pollTimer = setTimeout(() => {
-          pollTimer = 0;
-          refreshFeishuState();
+        current.pollTimer = setTimeout(() => {
+          current.pollTimer = 0;
+          refreshFeishuState(current);
         }, 2500);
       }
     }
@@ -208,67 +225,74 @@
     return note;
   }
 
-  async function activateFeishu() {
-    if (!feishu || feishu.busy) return;
-    const current = feishu;
+  function readControllerNote(controller) {
+    if (controller.kind === 'detail') {
+      const detail = noPosts() ? null : detailPlacement();
+      if (!detail || String(detail.id) !== String(controller.id)) return null;
+      return readDetailNote(detail, true);
+    }
+    const note = readPost(controller.root);
+    return note && String(note.id) === String(controller.id) && postId(note.url) === String(controller.id) ? note : null;
+  }
+
+  async function activateFeishu(current) {
+    if (!current || current.busy || feishus.get(current.id) !== current) return;
     if (current.state?.kind === 'done' && current.state.url) {
       try {
         const result = await chrome.runtime.sendMessage({ kind: 'zy-open-feishu-doc', url: current.state.url });
-        if (result?.error && current === feishu) current.btn.title = result.error;
+        if (result?.error && feishus.get(current.id) === current) current.btn.title = result.error;
       } catch {
-        if (current === feishu) current.btn.title = '无法打开飞书文档，请检查浏览器标签页设置';
+        if (feishus.get(current.id) === current) current.btn.title = '无法打开飞书文档，请检查浏览器标签页设置';
       }
       return;
     }
     if (current.state?.kind === 'setup' || current.state?.kind === 'settings' || current.state?.settings) {
       current.busy = true;
-      renderFeishu(current.state);
+      renderFeishu(current, current.state);
       try {
         const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-open-settings' });
-        if (result?.error && current === feishu) current.btn.title = result.error;
+        if (result?.error && feishus.get(current.id) === current) current.btn.title = result.error;
       } catch {
-        if (current === feishu) current.btn.title = '无法打开飞书设置，请刷新原帖后重试';
+        if (feishus.get(current.id) === current) current.btn.title = '无法打开飞书设置，请刷新原帖后重试';
       } finally {
-        if (current === feishu) {
+        if (feishus.get(current.id) === current) {
           current.busy = false;
-          renderFeishu(current.state);
+          renderFeishu(current, current.state);
         }
       }
       return;
     }
-    const detail = noPosts() ? null : detailPlacement();
-    const note = detail ? readDetailNote(detail, true) : null;
+    const note = noPosts() ? null : readControllerNote(current);
     if (!note) {
-      renderFeishu({ kind: 'error', message: '原帖尚未加载完整，请展开后重试。' });
+      renderFeishu(current, { kind: 'error', message: '原帖尚未加载完整，请展开后重试。' });
       return;
     }
     current.busy = true;
     current.finished = false;
-    renderFeishu({ kind: 'progress', message: '正在连接飞书…' });
+    renderFeishu(current, { kind: 'progress', message: '正在连接飞书…' });
     try {
       const result = await chrome.runtime.sendMessage({ kind: 'zy-feishu-inline-save', note });
-      if (current !== feishu) return;
+      if (feishus.get(current.id) !== current) return;
       current.finished = true;
       current.busy = false;
-      renderFeishu(result || { kind: 'error', message: '后台没有返回保存结果。' });
+      renderFeishu(current, result || { kind: 'error', message: '后台没有返回保存结果。' });
     } catch {
-      if (current === feishu) {
+      if (feishus.get(current.id) === current) {
         current.finished = true;
         current.busy = false;
-        renderFeishu({ kind: 'error', message: '连接后台失败，请刷新原帖后重试。' });
+        renderFeishu(current, { kind: 'error', message: '连接后台失败，请刷新原帖后重试。' });
       }
     }
   }
 
-  async function openFeishu() {
-    const current = feishu;
+  async function openFeishu(current) {
     const url = current?.state?.kind === 'progress' ? '' : docLink(current?.state?.url);
-    if (!current || !url) return;
+    if (!current || !url || feishus.get(current.id) !== current) return;
     try {
       const result = await chrome.runtime.sendMessage({ kind: 'zy-open-feishu-doc', url });
-      if (result?.error && current === feishu) current.open.title = result.error;
+      if (result?.error && feishus.get(current.id) === current) current.open.title = result.error;
     } catch {
-      if (current === feishu) current.open.title = '无法打开飞书文档，请检查浏览器标签页设置';
+      if (feishus.get(current.id) === current) current.open.title = '无法打开飞书文档，请检查浏览器标签页设置';
     }
   }
 
@@ -336,19 +360,21 @@
         const download = event.target.closest?.('[data-zy-x-download]');
         const push = event.target.closest?.('[data-zy-x-feishu]');
         const open = event.target.closest?.('[data-zy-x-feishu-open]');
+        const pushOwner = push ? feishuOwners.get(push) : null;
+        const openOwner = open ? feishuOwners.get(open) : null;
         const control = download ? buttons.get(download) : null;
         if (
           (!control || !event.isTrusted) &&
-          !(push && feishu?.btn === push && event.isTrusted) &&
-          !(open && feishu?.open === open && event.isTrusted)
+          !(pushOwner && event.isTrusted) &&
+          !(openOwner && event.isTrusted)
         )
           return;
         if (kind.startsWith('key') && !['Enter', ' '].includes(event.key)) return;
         event.stopPropagation();
         if (kind !== 'click') return;
         event.preventDefault();
-        if (open && feishu?.open === open) openFeishu();
-        else if (push && feishu?.btn === push) activateFeishu();
+        if (openOwner) openFeishu(openOwner);
+        else if (pushOwner) activateFeishu(pushOwner);
         else if (control) activate(download, control);
       },
       true
@@ -356,11 +382,69 @@
   }
 
   chrome.runtime.onMessage.addListener((message, sender) => {
-    if (message?.kind !== 'zy-feishu-state' || sender?.id !== chrome.runtime.id || !feishu) return;
-    if (String(message.id) !== String(feishu.id)) return;
-    if (message.state?.kind === 'progress' && (feishu.finished || feishu.state?.kind === 'done')) return;
-    renderFeishu(message.state);
+    if (message?.kind !== 'zy-feishu-state' || sender?.id !== chrome.runtime.id) return;
+    const controller = feishus.get(String(message.id));
+    if (!controller) return;
+    if (message.state?.kind === 'progress' && (controller.finished || controller.state?.kind === 'done')) return;
+    renderFeishu(controller, message.state);
   });
+
+  function createFeedFeishu(placement) {
+    const feedSlot = document.createElement('span');
+    feedSlot.dataset.zyXSlot = '';
+    feedSlot.dataset.zyXFeed = '';
+    placement.actions.before(feedSlot);
+    return createFeishu(
+      { id: placement.id, url: placement.url },
+      {
+        kind: 'feed',
+        root: placement.root,
+        actions: placement.actions,
+        row: placement.row,
+        slot: feedSlot,
+      }
+    );
+  }
+
+  function syncFeed() {
+    if (!canUseFeishu) {
+      for (const controller of [...feishus.values()]) {
+        if (controller.kind === 'feed') destroyFeishu(controller);
+      }
+      return;
+    }
+    const placements = noPosts() ? [] : feedPlacements();
+    const byId = new Map(placements.map((placement) => [String(placement.id), placement]));
+    for (const controller of [...feishus.values()]) {
+      if (controller.kind !== 'feed') continue;
+      const placement = byId.get(controller.id);
+      if (!placement || placement.url !== controller.url || placement.root !== controller.root)
+        destroyFeishu(controller);
+    }
+    for (const placement of placements) {
+      const id = String(placement.id);
+      let controller = feishus.get(id);
+      if (!controller) controller = createFeedFeishu(placement);
+      if (!controller || controller.kind !== 'feed') continue;
+      controller.actions = placement.actions;
+      controller.row = placement.row;
+      const feedSlot = controller.slot;
+      if (
+        !feedSlot.isConnected ||
+        feedSlot.parentElement !== placement.actions.parentElement ||
+        feedSlot.nextElementSibling !== placement.actions
+      ) {
+        placement.actions.before(feedSlot);
+      }
+      if (
+        controller.btn.parentElement !== feedSlot ||
+        controller.btn.nextElementSibling !== controller.open ||
+        controller.open.parentElement !== feedSlot
+      ) {
+        feedSlot.append(controller.btn, controller.open);
+      }
+    }
+  }
 
   function sync() {
     scheduled = false;
@@ -379,9 +463,9 @@
     const inlinePlayers = detail && [...visible].some((box) => detail.players.includes(box));
     const needSlot = !!(detail && (note || inlinePlayers));
     if (slot && (!needSlot || slot.parentElement !== detail?.row)) {
+      closeDetailFeishu();
       slot.remove();
       slot = null;
-      closeFeishu();
     }
     if (detail && needSlot && !slot) {
       slot = document.createElement('span');
@@ -401,17 +485,41 @@
     }
     for (const box of visible) if (!controls.has(box)) create(box, parent(box), number(box));
     if (detail && note && slot) {
-      if (feishu && (feishu.id !== note.id || feishu.url !== note.url || feishu.row !== detail.row)) closeFeishu();
-      if (!feishu) createFeishu(note, detail.row);
+      for (const controller of [...feishus.values()]) {
+        if (controller.kind === 'detail' && (controller.id !== String(note.id) || controller.url !== note.url))
+          destroyFeishu(controller);
+      }
+      let controller = feishus.get(String(note.id));
       if (
-        feishu.btn.parentElement !== slot ||
-        feishu.btn.nextElementSibling !== feishu.open ||
-        feishu.open.parentElement !== slot
+        controller &&
+        (controller.kind !== 'detail' ||
+          controller.url !== note.url ||
+          controller.root !== detail.root ||
+          controller.row !== detail.row)
+      ) {
+        destroyFeishu(controller);
+        controller = null;
+      }
+      if (!controller) {
+        controller = createFeishu(note, {
+          kind: 'detail',
+          root: detail.root,
+          row: detail.row,
+          slot,
+        });
+      }
+      controller.root = detail.root;
+      controller.row = detail.row;
+      if (
+        controller.btn.parentElement !== slot ||
+        controller.btn.nextElementSibling !== controller.open ||
+        controller.open.parentElement !== slot
       )
-        slot.append(feishu.btn, feishu.open);
-    } else if (feishu) {
-      closeFeishu();
+        slot.append(controller.btn, controller.open);
+    } else {
+      closeDetailFeishu();
     }
+    syncFeed();
   }
 
   function schedule() {
@@ -450,7 +558,10 @@
       attributeFilter: ['data-testid'],
     });
   window.addEventListener('pagehide', () => {
-    stopPolling();
+    for (const controller of feishus.values()) {
+      clearTimeout(controller.pollTimer);
+      controller.pollTimer = 0;
+    }
     watch.disconnect();
   });
   window.addEventListener('popstate', schedule);

@@ -505,3 +505,91 @@ test('断开本机助手会取消尚未交付的原图预取且不产生未处�
   assert.equal(aborts, 3);
   assert.deepEqual(unhandled, []);
 });
+
+test('X 首页信息流可为不同主帖后台保存并各自恢复状态', async () => {
+  localValues['zhiye.feishu'] = config;
+  const home = { id: 'demo', url: 'https://x.com/home', tab: { id: 81, url: 'https://x.com/home' } };
+  const rawA = {
+    url: note.url,
+    id: note.id,
+    author: '原作者',
+    handle: '@a',
+    timeLabel: '1h',
+    blocks: [
+      { type: 'p', runs: [{ text: '第一篇' }] },
+      { type: 'image', src: 'https://pbs.twimg.com/media/feedA.jpg' },
+    ],
+  };
+  const rawB = {
+    ...rawA,
+    url: other.url,
+    id: other.id,
+    blocks: [{ type: 'p', runs: [{ text: '第二篇' }] }],
+  };
+  const start = connected.length;
+  const savingA = chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note: rawA }, home);
+  await waitFor(() => connected.length > start);
+  const portA = connected.at(-1);
+  const savingB = chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note: rawB }, home);
+  await waitFor(() => connected.length > start + 1);
+  const portB = connected.at(-1);
+  assert.notEqual(portA, portB);
+  assert.equal(portA.posted[0].note.id, '120');
+  assert.equal(portB.posted[0].note.id, '122');
+  portA.onMessage.fire({ kind: 'progress', message: '正在上传飞书 1 / 2…' });
+  await waitFor(() =>
+    tabMessages.some(([tab, message]) => tab === 81 && message?.id === '120' && message?.state?.kind === 'progress')
+  );
+  portB.onMessage.fire({ kind: 'done', url: 'https://www.feishu.cn/docx/feedB122' });
+  const resultB = await savingB;
+  assert.equal(resultB.kind, 'done');
+  assert.equal(resultB.url, 'https://www.feishu.cn/docx/feedB122');
+  const stateB = await chrome.runtime.__send({ kind: 'zy-feishu-inline-state', id: '122', url: other.url }, home);
+  assert.equal(stateB.configured, true);
+  assert.equal(stateB.state.kind, 'done');
+  assert.equal(stateB.state.url, 'https://www.feishu.cn/docx/feedB122');
+  const stateA = await chrome.runtime.__send({ kind: 'zy-feishu-inline-state', id: '120', url: note.url }, home);
+  assert.equal(stateA.state.kind, 'progress');
+  assert(!JSON.stringify(stateA).includes(config.folder));
+  portA.onMessage.fire({ kind: 'done', url: 'https://www.feishu.cn/docx/feedA120' });
+  const resultA = await savingA;
+  assert.equal(resultA.kind, 'done');
+  assert.equal(resultA.url, 'https://www.feishu.cn/docx/feedA120');
+  const finalA = await chrome.runtime.__send({ kind: 'zy-feishu-inline-state', id: '120', url: note.url }, home);
+  assert.equal(finalA.state.kind, 'done');
+  assert.equal(finalA.state.url, 'https://www.feishu.cn/docx/feedA120');
+});
+
+test('首页信息流只接受 X 页面发来的合法主帖，状态查询要求编号与链接一致', async () => {
+  localValues['zhiye.feishu'] = config;
+  const start = connected.length;
+  for (const sender of [
+    { id: 'demo', url: 'https://x.com/home', tab: { id: 82, url: 'https://x.com/a/status/121' } },
+    { id: 'demo', url: 'https://example.com/home', tab: { id: 82, url: 'https://example.com/home' } },
+    { id: 'demo', url: 'https://x.com/home', origin: 'https://example.com', tab: { id: 82, url: 'https://x.com/home' } },
+    { id: 'demo', url: 'https://x.com/home' },
+  ]) {
+    const result = await chrome.runtime.__send({ kind: 'zy-feishu-inline-save', note }, sender);
+    assert.equal(result.kind, 'error');
+  }
+  assert.equal(connected.length, start);
+  const home = { id: 'demo', url: 'https://x.com/home', tab: { id: 82, url: 'https://x.com/home' } };
+  for (const request of [
+    { kind: 'zy-feishu-inline-state', id: '120', url: 'https://x.com/a/status/121' },
+    { kind: 'zy-feishu-inline-state', id: '121', url: 'https://example.com/a/status/121' },
+    { kind: 'zy-feishu-inline-state' },
+  ]) {
+    const result = await chrome.runtime.__send(request, home);
+    assert.equal(result.kind, 'error');
+  }
+  const empty = await chrome.runtime.__send(
+    { kind: 'zy-feishu-inline-state', id: '140', url: 'https://x.com/a/status/140' },
+    home
+  );
+  assert.deepEqual(empty, { configured: true, state: null });
+  opened.length = 0;
+  assert.equal((await chrome.runtime.__send({ kind: 'zy-open-feishu-doc', url: documentUrl }, home)).ok, true);
+  assert.equal(opened[0].url, documentUrl);
+  assert((await chrome.runtime.__send({ kind: 'zy-open-feishu-doc', url: 'https://evil.example/docx/a' }, home)).error);
+  assert.equal(opened.length, 1);
+});

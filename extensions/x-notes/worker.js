@@ -20,10 +20,14 @@ function inlinePage(sender) {
   // isolated content script; cross-check tab.url whenever Chrome supplies it.
   const tab = sender.tab.url ? String(sender.tab.url).split('#')[0] : page;
   if (!Zhiye.xPage.test(page) || !Zhiye.xPage.test(tab)) return null;
-  const id = postId(page);
-  if (!id || postId(tab) !== id) return null;
   if (sender.origin && sender.origin !== new URL(page).origin) return null;
-  return { id, url: page };
+  const id = postId(page);
+  const tabId = postId(tab);
+  if (id) return tabId === id ? { id, url: page } : null;
+  // Home timeline and other X feed pages have no status ID in the URL.
+  // The content script names the clicked top-level post in its message.
+  if (tabId) return null;
+  return { id: '', url: page };
 }
 
 function publicFeishuState(value) {
@@ -50,20 +54,34 @@ function openInlineSettings(sender) {
   return chrome.tabs.create({ url: chrome.runtime.getURL('reader.html') + '?settings=1' + tab });
 }
 
-async function inlineState(sender) {
+async function inlineState(message, sender) {
   const page = inlinePage(sender);
   if (!page) return { kind: 'error', message: '只支持读取 X 主帖的飞书状态。' };
+  let id = page.id;
+  if (!id) {
+    id = String(message?.id || '');
+    const url = String(message?.url || '');
+    if (!/^\d+$/.test(id) || postId(url) !== id || !Zhiye.xPage.test(url)) {
+      return { kind: 'error', message: '只能读取当前 X 信息流主帖的飞书状态。' };
+    }
+  }
   const config = await readFeishuConfig();
   if (!config) return { configured: false, state: null };
-  const data = await chrome.storage.session.get(jobKey(config, { id: page.id }));
-  return { configured: true, state: publicFeishuState(data?.[jobKey(config, { id: page.id })]) };
+  const key = jobKey(config, { id });
+  const data = await chrome.storage.session.get(key);
+  return { configured: true, state: publicFeishuState(data?.[key]) };
 }
 
 async function saveInline(message, sender) {
   const page = inlinePage(sender);
-  if (!page) return { kind: 'error', message: '只能从当前 X 主帖推送内容。' };
+  if (!page) return { kind: 'error', message: '只能从当前 X 页面推送主帖内容。' };
   const note = normalize(message?.note);
-  if (!note || note.id !== page.id) return { kind: 'error', message: '原帖已变化，请刷新后重新推送。' };
+  if (!note || !note.id || postId(note.url) !== note.id) {
+    return { kind: 'error', message: '原帖内容无效，请刷新后重新推送。' };
+  }
+  if (page.id && note.id !== page.id) {
+    return { kind: 'error', message: '原帖已变化，请刷新后重新推送。' };
+  }
   const config = await readFeishuConfig();
   if (!config) {
     await openInlineSettings(sender).catch(() => {});
@@ -106,7 +124,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       return true;
     }
     if (msg.kind === 'zy-feishu-inline-state') {
-      inlineState(sender).then(respond, () => respond({ configured: false, state: null }));
+      inlineState(msg, sender).then(respond, () => respond({ configured: false, state: null }));
       return true;
     }
     if (msg.kind === 'zy-feishu-inline-save') {
