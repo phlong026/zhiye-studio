@@ -195,7 +195,7 @@ test('实际运行时文件可从安装目录独立加载，拒绝非本扩展�
   assert.equal(spawnSync(host.path, [origin], { env, input, timeout: 5000 }).status, 1);
 });
 
-test('安装前确认 CLI 支持个人登录、原生文档请求和插图，缺能力时不注册', onMac, (t) => {
+test('安装前确认 CLI 支持个人登录和原图 multipart 上传，缺能力时不注册', onMac, (t) => {
   const { run, cli, browser } = fixture(t);
   const file = browser('Google/Chrome');
   mkdirSync(dirname(file), { recursive: true });
@@ -203,5 +203,14 @@ test('安装前确认 CLI 支持个人登录、原生文档请求和插图，缺
   const result = run();
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /CLI/);
+  assert(!existsSync(file));
+  put(
+    cli,
+    '#!/bin/sh\ncase "$*" in *--help) echo "--scope --json --as --data --params" ;; *) exit 93 ;; esac\n',
+    0o700
+  );
+  const missingFile = run();
+  assert.notEqual(missingFile.status, 0);
+  assert.match(missingFile.stderr, /CLI/);
   assert(!existsSync(file));
 });

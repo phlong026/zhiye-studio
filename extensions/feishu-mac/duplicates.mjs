@@ -75,22 +75,144 @@ async function inspect(call, id, expected, untouched) {
     (page.children?.length || 0) !== body.length ||
     page.comment_ids?.length ||
     (!body.length && !(untouched && expected.previousUrl === 'https://www.feishu.cn/docx/' + id)) ||
-    body.length > expected.blocks.length
+    body.length > expected.blocks.length + expected.images.length
   )
     return;
-  let fallback = false;
-  const photos = [];
-  for (const [i, row] of body.entries()) {
-    if (row.parent_id !== id || row.block_id !== page.children[i]) return;
-    if (sameBlock(row, expected.blocks[i])) {
-      if (row.block_type === 27) photos.push({ index: i, token: row.image.token });
-      continue;
-    }
-    const image = expected.images.find((m) => m.index === i);
-    if (!image || !sameBlock(row, feishuImageLink(image.src))) return;
-    fallback = true;
+  for (const [index, row] of body.entries())
+    if (row.parent_id !== id || row.block_id !== page.children[index]) return;
+
+  const imageAt = new Map(expected.images.map((image) => [image.index, image]));
+  function imageState(row, expectedBlock) {
+    if (
+      expectedBlock.block_type !== 27 ||
+      row.block_type !== 27 ||
+      row.image?.caption?.content ||
+      row.children?.length ||
+      row.comment_ids?.length
+    )
+      return;
+    const token = row.image?.token || '';
+    if (token && !sameBlock(row, expectedBlock)) return;
+    return { blockId: row.block_id, token };
   }
-  return { id, photos, length: body.length, fallback, complete: !fallback && body.length === expected.blocks.length };
+  function isFallback(row, index) {
+    const image = imageAt.get(index);
+    return !!image && sameBlock(row, feishuImageLink(image.src));
+  }
+  function matched(row, index) {
+    const expectedBlock = expected.blocks[index];
+    if (expectedBlock.block_type === 27) {
+      const state = imageState(row, expectedBlock);
+      return state ? { kind: 'image', ...state } : isFallback(row, index) ? { kind: 'fallback' } : null;
+    }
+    return sameBlock(row, expectedBlock) ? { kind: 'normal' } : null;
+  }
+
+  let photos = [],
+    fallbacks = [],
+    extras = [],
+    fallback = false;
+
+  if (body.length < expected.blocks.length) {
+    // A prefix may contain already-bound images or finalized fallback links.
+    for (const [index, row] of body.entries()) {
+      const match = matched(row, index);
+      if (!match) return;
+      if (match.kind === 'image')
+        photos.push({ index, blockId: match.blockId, token: match.token, position: index });
+      else if (match.kind === 'fallback') fallback = true;
+    }
+  } else {
+    const extraCount = body.length - expected.blocks.length;
+    if (extraCount > expected.images.length) return;
+    // States are keyed by the number of extra fallback blocks consumed. Every
+    // pairing must advance exactly one expected image and two adjacent rows.
+    let states = new Map([[0, { photos: [], fallbacks: [], extras: [], fallback: false }]]);
+    for (let expectedIndex = 0; expectedIndex < expected.blocks.length; expectedIndex++) {
+      const next = new Map();
+      let ambiguous = false;
+      function add(state) {
+        const prior = next.get(state.k);
+        if (prior) {
+          if (JSON.stringify(prior) !== JSON.stringify(state)) ambiguous = true;
+          return;
+        }
+        next.set(state.k, state);
+      }
+      for (const [k, state] of states) {
+        const actualIndex = expectedIndex + k;
+        const row = body[actualIndex];
+        if (!row) continue;
+        const match = matched(row, expectedIndex);
+        if (match) {
+          const copied = {
+            k,
+            photos: [...state.photos],
+            fallbacks: [...state.fallbacks],
+            extras: [...state.extras],
+            fallback: state.fallback || match.kind === 'fallback',
+          };
+          if (match.kind === 'image')
+            copied.photos.push({
+              index: expectedIndex,
+              blockId: match.blockId,
+              token: match.token,
+              position: actualIndex,
+            });
+          if (match.kind === 'fallback')
+            copied.fallbacks.push({ index: expectedIndex, position: actualIndex });
+          add(copied);
+        }
+
+        if (expected.blocks[expectedIndex].block_type !== 27) continue;
+        const image = imageState(row, expected.blocks[expectedIndex]);
+        const paired = body[actualIndex + 1];
+        if (!image || !paired || !isFallback(paired, expectedIndex)) continue;
+        const copied = {
+          k: k + 1,
+          photos: [
+            ...state.photos,
+            {
+              index: expectedIndex,
+              blockId: image.blockId,
+              token: image.token,
+              position: actualIndex,
+              extraIndex: actualIndex + 1,
+            },
+          ],
+          fallbacks: [...state.fallbacks],
+          extras: [...state.extras, actualIndex + 1],
+          fallback: true,
+        };
+        add(copied);
+      }
+      if (ambiguous || !next.size) return;
+      states = next;
+    }
+    const result = states.get(extraCount);
+    if (!result) return;
+    ({ photos, fallbacks, extras, fallback } = result);
+  }
+
+  const complete =
+    !fallback &&
+    body.length === expected.blocks.length &&
+    photos.length === expected.images.length &&
+    photos.every((photo) => photo.token);
+  const recoverable =
+    fallback &&
+    body.length >= expected.blocks.length &&
+    photos.length + fallbacks.length === expected.images.length;
+  return {
+    id,
+    photos,
+    length: Math.min(body.length, expected.blocks.length),
+    extras,
+    fallbacks,
+    fallback,
+    recoverable,
+    complete,
+  };
 }
 
 async function sameFolder(call, folder, owner, expected) {
@@ -118,7 +240,8 @@ export async function matchingNotes(call, folder, owner, expected) {
     );
     if (doc) found.push({ ...doc, modified: entry.modified_time });
   }
-  return found.sort((a, b) => b.length - a.length);
+  const rank = (doc) => (doc.complete ? 0 : doc.fallback ? 2 : 1);
+  return found.sort((a, b) => rank(a) - rank(b) || b.length - a.length);
 }
 
 // Separate uploads of the same bytes can have different file tokens.

@@ -7,11 +7,14 @@ import { saveNote } from '../feishu-mac/save.mjs';
 
 const folder = 'AbCdef1234567890';
 const url = 'https://x.com/a/status/123';
+const docPath = '/open-apis/docx/v1/documents';
+const uploadPath = '/open-apis/drive/v1/medias/upload_all';
 const image = { type: 'image', src: 'https://pbs.twimg.com/media/abc.jpg' };
 const p = (text) => ({ type: 'p', runs: [{ text }] });
 const note = { title: '采集样例', url, time: '2026年12月12日', blocks: [p('上'), image, p('下')] };
 const request = { note, folder };
-const jpg = Buffer.from([255, 216, 255, 224]).toString('base64');
+const jpg = Buffer.from([255, 216, 255, 224]);
+const jpg64 = jpg.toString('base64');
 const noWait = async () => {};
 function virtualClock() {
   let time = 0;
@@ -27,16 +30,49 @@ function virtualClock() {
 }
 const created = { code: 0, data: { document: { document_id: 'Doc98765432' } } };
 const payload = (args) => JSON.parse(args[args.indexOf('--data') + 1]);
+const option = (args, name) => args[args.indexOf(name) + 1];
+
+function simulatedRun(overrides = {}) {
+  let block = 0;
+  let upload = 0;
+  const calls = [];
+  async function run(args, options = {}) {
+    calls.push(args);
+    const method = args[1];
+    const path = args[2];
+    if (method === 'POST' && path === docPath) {
+      return overrides.create ? overrides.create(args, calls) : created;
+    }
+    if (method === 'POST' && path === uploadPath) {
+      if (overrides.upload) return overrides.upload(args, options, calls, ++upload);
+      return { code: 0, data: { file_token: 'imageTok' + upload++ } };
+    }
+    if (method === 'POST' && path?.endsWith('/children')) {
+      const body = payload(args);
+      if (overrides.children) {
+        const custom = await overrides.children(args, body, calls);
+        if (custom !== undefined) return custom;
+      }
+      const children = body.children.map((child) => ({ ...child, block_id: 'block' + block++ }));
+      return { code: 0, data: { children } };
+    }
+    if (method === 'PATCH' && path?.endsWith('/batch_update')) {
+      return overrides.bind ? overrides.bind(args, calls) : { code: 0, data: {} };
+    }
+    if (method === 'DELETE') return overrides.remove ? overrides.remove(args, calls) : { code: 0, data: {} };
+    throw new Error('unexpected command ' + method + ' ' + path);
+  }
+  return { run, calls, payload };
+}
 
 test('只认飞书云空间目录或单个 Token，不将文档、伪造域名或路径当作文件夹', () => {
-  for (const v of [
+  for (const value of [
     folder,
     ' https://team.feishu.cn/drive/folder/' + folder + '/?from=copylink ',
     'https://feishu.cn/drive/folder/' + folder,
-  ]) {
-    assert.equal(feishuFolder(v), folder);
-  }
-  for (const v of [
+  ])
+    assert.equal(feishuFolder(value), folder);
+  for (const value of [
     '',
     '--flag',
     '../abc',
@@ -46,100 +82,373 @@ test('只认飞书云空间目录或单个 Token，不将文档、伪造域名�
     'https://bad@x.feishu.cn/drive/folder/' + folder,
     'https://feishu.cn/drive/folder/a/b',
     'ab cd',
-  ]) {
-    assert.equal(feishuFolder(v), '');
-  }
+  ])
+    assert.equal(feishuFolder(value), '');
 });
 
-test('在个人指定文件夹建一篇文档，图文有序，临时图片立即清理，保留署名时间', async () => {
-  const calls = [],
-    states = [];
-  let path;
-  async function run(args, opts) {
-    calls.push(args);
-    assert.equal(args[args.indexOf('--as') + 1], 'user');
-    if (calls.length === 1) {
-      assert.deepEqual(payload(args), { title: note.title, folder_token: folder });
-      return created;
-    }
-    if (args[0] === 'docs') {
-      assert.equal(args[1], '+media-insert');
-      assert.equal(args[args.indexOf('--doc') + 1], 'Doc98765432');
-      path = join(opts.cwd, args[args.indexOf('--file') + 1]);
-      assert.equal((await readFile(path)).toString('base64'), jpg);
-    }
-    return { code: 0 };
-  }
+test('一次写入图文占位，按原顺序上传原图字节并一次绑定，保留署名时间和完整正文', async () => {
+  const uploads = [],
+    states = [],
+    paths = [];
+  const fixture = simulatedRun({
+    async upload(args, options) {
+      const file = option(args, '--file');
+      const path = join(options.cwd, file);
+      paths.push(path);
+      const bytes = await readFile(path);
+      uploads.push({ body: payload(args), file, bytes });
+      return { code: 0, data: { file_token: 'imageTok123' } };
+    },
+  });
+  const { run, calls } = fixture;
   const clock = virtualClock();
   const result = await saveNote(
     request,
     run,
     async (index) => {
       assert.equal(index, 0);
-      return { data: jpg, ext: 'jpg' };
+      return { data: jpg64, ext: 'jpg' };
     },
-    (s) => states.push(s),
+    (state) => states.push(state),
     clock.sleep,
     undefined,
     clock.now
   );
   assert.match(result.url, /\/docx\/Doc98765432$/);
   assert.equal(result.missing, 0);
+  assert.equal(result.warning, '');
   assert.equal(calls.length, 4);
-  assert.match(JSON.stringify(payload(calls[1])), /2026年12月12日.*上/);
-  assert.equal(payload(calls[3]).children[0].text.elements[0].text_run.content, '下');
-  assert(states.some((s) => s.url === result.url));
-  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  assert.deepEqual(calls.map((args) => args[1] + ' ' + args[2]), [
+    'POST ' + docPath,
+    'POST ' + docPath + '/Doc98765432/blocks/Doc98765432/children',
+    'POST ' + uploadPath,
+    'PATCH ' + docPath + '/Doc98765432/blocks/batch_update',
+  ]);
+  const body = payload(calls[1]).children;
+  assert.equal(body.length, 4);
+  assert.match(JSON.stringify(body), /2026年12月12日.*上/);
+  assert.deepEqual(body[2], { block_type: 27, image: {} });
+  assert.equal(body[3].text.elements[0].text_run.content, '下');
+  assert.deepEqual(uploads[0].body, {
+    file_name: 'image.jpg',
+    parent_node: 'block2',
+    parent_type: 'docx_image',
+    size: jpg.length,
+  });
+  assert.equal(uploads[0].file, 'image.jpg');
+  assert.deepEqual(uploads[0].bytes, jpg);
+  assert.deepEqual(payload(calls[3]).requests, [
+    { block_id: 'block2', replace_image: { token: 'imageTok123' } },
+  ]);
+  assert(states.some((state) => state.url === result.url));
+  assert(!clock.waits.includes(370) && !clock.waits.includes(720));
+  await assert.rejects(readFile(paths[0]), { code: 'ENOENT' });
 });
 
-test('图片获取或上传失败，原位保留链接，后文不丢失', async () => {
-  for (const media of [null, { data: jpg, ext: 'jpg' }]) {
-    const rows = [];
-    const run = async (args) => {
-      if (args[0] === 'docs') throw new Error('upload failed');
-      if (args[2].endsWith('/documents')) return created;
-      rows.push(...payload(args).children);
-      return { code: 0 };
-    };
+test('多图最多三路并发上传，所有原图字节、位置和绑定顺序保持不变', async () => {
+  const photos = Array.from({ length: 5 }, (_, i) => ({
+    type: 'image',
+    src: 'https://pbs.twimg.com/media/photo' + i + '.png',
+  }));
+  const multi = { ...note, blocks: [p('开头'), ...photos, p('结尾')] };
+  const expected = Array.from({ length: 5 }, (_, i) => Buffer.from([137, 80, 78, 71, i]));
+  let active = 0,
+    peak = 0,
+    reads = 0,
+    readPeak = 0;
+  const seen = new Map();
+  const fixture = simulatedRun({
+    async upload(args, options) {
+      active++;
+      peak = Math.max(peak, active);
+      const body = payload(args);
+      const bytes = await readFile(join(options.cwd, option(args, '--file')));
+      seen.set(body.parent_node, bytes);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active--;
+      return { code: 0, data: { file_token: 'imageTok' + String(seen.size).padStart(3, '0') } };
+    },
+  });
+  const clock = virtualClock();
+  const result = await saveNote(
+    { folder, note: multi },
+    fixture.run,
+    async (index) => {
+      reads++;
+      readPeak = Math.max(readPeak, reads);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      reads--;
+      return { data: expected[index].toString('base64'), ext: 'png' };
+    },
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 0);
+  assert.equal(peak, 3);
+  assert.equal(readPeak, 1);
+  assert.equal(seen.size, 5);
+  for (let i = 0; i < 5; i++) assert.deepEqual(seen.get('block' + (i + 2)), expected[i]);
+  const bind = fixture.calls.find((args) => args[1] === 'PATCH');
+  assert.deepEqual(
+    payload(bind).requests.map((entry) => entry.block_id),
+    ['block2', 'block3', 'block4', 'block5', 'block6']
+  );
+  assert.equal(payload(bind).requests.length, 5);
+  assert(!clock.waits.includes(370) && !clock.waits.includes(720));
+});
+
+test('图片获取或上传失败，原位写入原图链接并删除空占位，后文不丢失', async () => {
+  for (const failure of ['read', 'upload']) {
+    const fixture = simulatedRun({
+      upload() {
+        if (failure === 'upload') return { ok: false, error: { code: 500 } };
+      },
+    });
     const clock = virtualClock();
-    const r = await saveNote(
+    const result = await saveNote(
       request,
-      run,
-      async () => media,
+      fixture.run,
+      async () => (failure === 'read' ? null : { data: jpg64, ext: 'jpg' }),
       () => {},
       clock.sleep,
       undefined,
       clock.now
     );
-    assert.equal(r.missing, 1);
-    assert.equal(rows.length, 4);
-    assert.equal(decodeURIComponent(rows[2].text.elements[0].text_run.text_element_style.link.url), image.src);
-    assert.match(JSON.stringify(rows[3]), /下/);
+    assert.equal(result.missing, 1);
+    const inserts = fixture.calls.filter((args) => {
+      const body = payload(args);
+      return args[1] === 'POST' && args[2].endsWith('/children') && body.index !== -1;
+    });
+    assert.equal(inserts.length, 1);
+    const fallback = payload(inserts[0]);
+    assert.equal(fallback.index, 3);
+    assert.match(JSON.stringify(fallback.children[0]), /图片未能保存，查看原图/);
+    assert.equal(
+      decodeURIComponent(fallback.children[0].text.elements[0].text_run.text_element_style.link.url),
+      image.src
+    );
+    const remove = fixture.calls.find((args) => args[1] === 'DELETE');
+    assert.deepEqual(payload(remove), { start_index: 2, end_index: 3 });
+    assert.equal(fixture.calls.filter((args) => args[1] === 'PATCH').length, 0);
   }
 });
 
-test('多批写入单批不超过 50，受限重试沿用同一请求标记，不重复建档', async () => {
-  const called = [];
-  const run = async (args) => {
-    if (args[2].endsWith('/documents')) return created;
-    called.push(args);
-    if (called.length === 1) return { code: 99991400 };
-    return { code: 0 };
-  };
-  await saveNote(
-    { folder, note: { url, blocks: Array.from({ length: 115 }, () => p('段落')) } },
-    run,
+test('多批写入单批不超过 50，受限重试沿用同一请求标记，不重复建档或插图', async () => {
+  let childrenAttempt = 0;
+  const fixture = simulatedRun({
+    children(args, body) {
+      if (body.index !== -1) return;
+      if (++childrenAttempt === 1) return { code: 99991400 };
+    },
+  });
+  const clock = virtualClock();
+  const large = { ...note, blocks: Array.from({ length: 115 }, () => p('段落')) };
+  const result = await saveNote(
+    { folder, note: large },
+    fixture.run,
     null,
     () => {},
-    noWait
+    clock.sleep,
+    undefined,
+    clock.now
   );
+  assert.match(result.url, /Doc98765432/);
+  assert.equal(fixture.calls.filter((args) => args[2] === docPath).length, 1);
+  const batches = fixture.calls.filter((args) => {
+    const body = payload(args);
+    return args[1] === 'POST' && args[2].endsWith('/children') && body.index === -1;
+  });
   assert.deepEqual(
-    called.map((c) => payload(c).children.length),
+    batches.map((args) => payload(args).children.length),
     [50, 50, 50, 16]
   );
-  assert.deepEqual(called[0], called[1]);
-  assert.notDeepEqual(called[1], called[2]);
+  assert.deepEqual(batches[0], batches[1]);
+  assert.notDeepEqual(batches[1], batches[2]);
+  assert(clock.waits.includes(1200));
+  assert(!clock.waits.includes(370) && !clock.waits.includes(720));
 });
+
+test('正文、图片绑定和失败回退共用滚动一秒最多三次编辑的预算', async () => {
+  const blocks = [...Array.from({ length: 150 }, (_, i) => p('段落' + i)), image];
+  const fixture = simulatedRun();
+  const clock = virtualClock();
+  const edits = [];
+  async function run(args, options) {
+    const method = args[1];
+    const path = args[2];
+    if (
+      (method === 'POST' && path.endsWith('/children')) ||
+      (method === 'PATCH' && path.endsWith('/batch_update')) ||
+      method === 'DELETE'
+    )
+      edits.push({ at: clock.now(), cost: 1 });
+    return fixture.run(args, options);
+  }
+  const result = await saveNote(
+    { folder, note: { ...note, blocks } },
+    run,
+    async () => ({ data: jpg64, ext: 'jpg' }),
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 0);
+  assert(edits.length >= 5);
+  for (const start of edits) {
+    const used = edits.filter((edit) => edit.at >= start.at && edit.at < start.at + 1000);
+    assert(used.reduce((sum, edit) => sum + edit.cost, 0) <= 3);
+  }
+  assert(!clock.waits.includes(370) && !clock.waits.includes(720));
+});
+
+test('明确限流会重试原图上传，不重复绑定，仍在失败后保留原位链接', async () => {
+  let uploads = 0;
+  const fixture = simulatedRun({
+    upload() {
+      uploads++;
+      return { code: 99991400 };
+    },
+  });
+  const clock = virtualClock();
+  const result = await saveNote(
+    { folder, note: { ...note, blocks: [image, p('后文')] } },
+    fixture.run,
+    async () => ({ data: jpg64, ext: 'jpg' }),
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 1);
+  assert.equal(uploads, 3);
+  assert.equal(fixture.calls.filter((args) => args[1] === 'PATCH').length, 0);
+  assert(clock.waits.includes(1200) && clock.waits.includes(2400));
+});
+
+test('上传素材遇到事务冲突时有限退避重试，仍绑定原图而不降级为链接', async () => {
+  let uploads = 0;
+  const fixture = simulatedRun({
+    upload() {
+      uploads++;
+      return uploads === 1 ? { code: 1061045 } : { code: 0, data: { file_token: 'imageTok123' } };
+    },
+  });
+  const clock = virtualClock();
+  const result = await saveNote(
+    request,
+    fixture.run,
+    async () => ({ data: jpg64, ext: 'jpg' }),
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 0);
+  assert.equal(result.warning, '');
+  assert.equal(uploads, 2);
+  assert(clock.waits.includes(1200));
+  assert.deepEqual(
+    payload(fixture.calls.find((args) => args[1] === 'PATCH')).requests,
+    [{ block_id: 'block2', replace_image: { token: 'imageTok123' } }]
+  );
+  assert.equal(
+    fixture.calls.filter((args) => {
+      const body = payload(args);
+      return (
+        args[1] === 'POST' &&
+        args[2]?.endsWith('/children') &&
+        body.index !== -1 &&
+        Array.isArray(body.children) &&
+        body.children[0]?.block_type === 2
+      );
+    }).length,
+    0
+  );
+});
+
+for (const [count, batches] of [
+  [21, [20, 1]],
+  [45, [20, 20, 5]],
+]) {
+  test(`${count} 张原图按每批最多 20 张绑定，顺序、字节和并发上限保持不变，重试沿用请求标记`, async () => {
+    const photos = Array.from({ length: count }, (_, i) => ({
+      type: 'image',
+      src: 'https://pbs.twimg.com/media/photo' + i + '.png',
+    }));
+    const blocks = [p('开头'), ...photos, p('结尾')];
+    const bytes = Array.from({ length: count }, (_, i) => Buffer.from([137, 80, 78, 71, i]));
+    let active = 0,
+      peak = 0,
+      reads = 0,
+      bindAttempts = 0,
+      started = 0;
+    const uploaded = new Map();
+    const bindCalls = [];
+    const fixture = simulatedRun({
+      async upload(args, options) {
+        active++;
+        peak = Math.max(peak, active);
+        const body = payload(args);
+        const bytes = await readFile(join(options.cwd, option(args, '--file')));
+        const delay = 4 + (2 - (started++ % 3)) * 12;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        active--;
+        uploaded.set(body.parent_node, bytes);
+        return { code: 0, data: { file_token: 'tok-' + body.parent_node } };
+      },
+      bind(args) {
+        bindCalls.push(args);
+        if (++bindAttempts === 1) return { code: 99991400 };
+        return { code: 0, data: {} };
+      },
+    });
+    const clock = virtualClock();
+    const result = await saveNote(
+      { folder, note: { ...note, blocks } },
+      fixture.run,
+      async (index) => {
+        reads++;
+        return { data: bytes[index].toString('base64'), ext: 'png' };
+      },
+      () => {},
+      clock.sleep,
+      undefined,
+      clock.now
+    );
+    assert.equal(result.missing, 0);
+    assert.equal(result.warning, '');
+    assert.equal(reads, count);
+    assert.equal(peak, 3);
+    assert.equal(uploaded.size, count);
+    assert.equal(bindAttempts, batches.length + 1);
+    assert.deepEqual(bindCalls[0], bindCalls[1]);
+    assert.deepEqual(bindCalls.slice(2).map((args) => payload(args).requests.length), batches.slice(1));
+    assert.deepEqual(
+      [bindCalls[0], ...bindCalls.slice(2)].map((args) => payload(args).requests.length),
+      batches
+    );
+    const requests = bindCalls
+      .filter((args, index) => index !== 1)
+      .flatMap((args) => payload(args).requests);
+    const blockIds = requests.map((entry) => entry.block_id);
+    assert.notDeepEqual([...uploaded.keys()], blockIds);
+    const numbers = blockIds.map((blockId) => Number(blockId.slice('block'.length)));
+    assert.deepEqual(
+      numbers,
+      Array.from({ length: count }, (_, i) => numbers[0] + i)
+    );
+    assert.deepEqual(
+      requests.map((entry) => entry.replace_image.token),
+      requests.map((entry) => 'tok-' + entry.block_id)
+    );
+    blockIds.forEach((blockId, index) => assert.deepEqual(uploaded.get(blockId), bytes[index]));
+    assert(clock.waits.includes(1200));
+    assert(!clock.waits.includes(370) && !clock.waits.includes(720));
+  });
+}
 
 test('校验失败不写入，正文意外失败带已创建链接，屏蔽外部错误原文', async () => {
   const fail = async () => {
@@ -154,43 +463,25 @@ test('校验失败不写入，正文意外失败带已创建链接，屏蔽外�
   };
   await assert.rejects(
     saveNote(request, run, null, () => {}, noWait),
-    (e) => {
-      assert.match(e.url, /Doc98765432/);
-      assert.doesNotMatch(e.message, /private-content/);
+    (error) => {
+      assert.match(error.url, /Doc98765432/);
+      assert.doesNotMatch(error.message, /private-content/);
       return true;
     }
   );
   assert.equal(calls, 2);
 });
 
-test('不因 CLI 含糊的回包把空文档当成已保存，不在图片上传失败后重复插图', async () => {
-  let count = 0;
-  const malformed = async () => (++count === 1 ? created : {});
+test('不因含糊回包把新建文档当成已保存', async () => {
+  const fixture = simulatedRun({
+    children() {
+      return { code: 0 };
+    },
+  });
   await assert.rejects(
-    saveNote({ folder, note: { url, blocks: [p('测试')] } }, malformed, null, () => {}, noWait),
+    saveNote({ folder, note: { url, blocks: [p('测试')] } }, fixture.run, null, () => {}, noWait),
     /不完整/
   );
-  let inserted = 0;
-  const throttled = async (args) => {
-    if (args[2]?.endsWith('/documents')) return created;
-    if (args[1] === '+media-insert') {
-      inserted++;
-      return { ok: false, code: 99991400 };
-    }
-    return { code: 0 };
-  };
-  const clock = virtualClock();
-  const result = await saveNote(
-    request,
-    throttled,
-    async () => ({ ext: 'jpg', data: jpg }),
-    () => {},
-    clock.sleep,
-    undefined,
-    clock.now
-  );
-  assert.equal(inserted, 1);
-  assert.equal(result.missing, 1);
 });
 
 test('令牌失效、文件夹无权、目录繁忙与网络异常分别处理，不回显飞书诊断', async () => {
@@ -214,81 +505,5 @@ test('令牌失效、文件夹无权、目录繁忙与网络异常分别处理�
         return true;
       }
     );
-  }
-  let count = 0;
-  const busy = async (args) =>
-    args[2].endsWith('/documents') ? (++count === 1 ? { code: 1770036 } : created) : { code: 0 };
-  const done = await saveNote({ folder, note: { url, blocks: [p('测试')] } }, busy, null, () => {}, noWait);
-  assert.match(done.url, /Doc98765432/);
-  assert.equal(count, 2);
-});
-
-test('图片上传成功后不额外等待固定间隔，仍保留正文分批间的节流', async () => {
-  const clock = virtualClock();
-  const run = async (args) => {
-    if (args[2]?.endsWith('/documents')) return created;
-    return { code: 0 };
-  };
-  const result = await saveNote(
-    request,
-    run,
-    async () => ({ ext: 'jpg', data: jpg }),
-    () => {},
-    clock.sleep,
-    undefined,
-    clock.now
-  );
-  assert.equal(result.missing, 0);
-  assert(!clock.waits.includes(720));
-  assert(clock.waits.includes(370));
-});
-
-test('相邻两张图片按至少一秒的写入启动间隔节流', async () => {
-  const clock = virtualClock();
-  const run = async (args) => {
-    if (args[2]?.endsWith('/documents')) return created;
-    return { code: 0 };
-  };
-  const result = await saveNote(
-    { folder, note: { ...note, blocks: [image, { ...image, src: image.src + '?second=1' }] } },
-    run,
-    async () => ({ ext: 'jpg', data: jpg }),
-    () => {},
-    clock.sleep,
-    undefined,
-    clock.now
-  );
-  assert.equal(result.missing, 0);
-  assert(clock.waits.some((milliseconds) => milliseconds >= 900 && milliseconds <= 1000));
-  assert(!clock.waits.includes(720));
-});
-
-test('正文与图片共用滚动一秒最多三次编辑的预算', async () => {
-  const clock = virtualClock();
-  const edits = [];
-  const run = async (args) => {
-    if (args[2]?.endsWith('/documents')) return created;
-    if (args[0] === 'docs' && args[1] === '+media-insert') edits.push({ at: clock.now(), cost: 2 });
-    else if (payload(args).children) edits.push({ at: clock.now(), cost: 1 });
-    return { code: 0 };
-  };
-  const result = await saveNote(
-    request,
-    run,
-    async () => ({ ext: 'jpg', data: jpg }),
-    () => {},
-    clock.sleep,
-    undefined,
-    clock.now
-  );
-  assert.equal(result.missing, 0);
-  assert.deepEqual(edits, [
-    { at: 0, cost: 1 },
-    { at: 370, cost: 2 },
-    { at: 1000, cost: 1 },
-  ]);
-  for (const start of edits) {
-    const used = edits.filter((edit) => edit.at >= start.at && edit.at < start.at + 1000);
-    assert(used.reduce((sum, edit) => sum + edit.cost, 0) <= 3);
   }
 });

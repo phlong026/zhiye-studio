@@ -39,10 +39,17 @@ else if(args[1]==='login'){
   if (!['space:document:retrieve', 'space:document:delete'].every(s => scopes.includes(s))) process.exit(42);
   print({event:'device_authorization',verification_uri_complete:process.env.MOCK_LOGIN,device_code:'do-not-return'});
   print({event:'authorization_complete'});
-} else if (args[1]==='+media-insert') print({ok:true});
-else if (args[1]==='GET' && args[2]==='/open-apis/drive/v1/files') print({code:0,data:{files:[],has_more:false}});
-else if (args[2]==='/open-apis/docx/v1/documents') print({code:0,data:{document:{document_id:'testDoc123'}}});
-else if(args[2]?.endsWith('/children')) print({code:0, data:{children:[]}});
+} else if (args[0]==='api' && args[2]==='/open-apis/drive/v1/medias/upload_all')
+  print({ok:true,data:{file_token:'imageTok123'}});
+else if (args[0]==='api' && args[1]==='POST' && args[2]==='/open-apis/docx/v1/documents')
+  print({ok:true,data:{document:{document_id:'testDoc123'}}});
+else if (args[0]==='api' && args[1]==='POST' && args[2]?.endsWith('/children')) {
+  const body = JSON.parse(args[args.indexOf('--data') + 1]);
+  print({ok:true,data:{children:body.children.map((child,i)=>({...child,block_id:'block' + i}))}});
+} else if (args[0]==='api' && args[1]==='PATCH' && args[2]?.endsWith('/batch_update')) print({ok:true,data:{}});
+else if (args[0]==='api' && args[1]==='DELETE') print({ok:true,data:{}});
+else if (args[0]==='api' && args[1]==='GET' && args[2]==='/open-apis/drive/v1/files')
+  print({ok:true,data:{files:[],has_more:false}});
 else process.exit(3);`;
 
 function frame(message) {
@@ -217,6 +224,36 @@ test('本地助手严格校验插件来源、飞书账号和登录状态，拒�
   assert.equal(expired.settings, true);
   const [bad] = await call(t, { kind: 'exec', args: ['api'] });
   assert.equal(bad.kind, 'error');
+});
+
+test('兼容新版 CLI 的 identities.user 状态，旧格式账号校验保持一致', async (t) => {
+  const nested = {
+    appId: profile.appId,
+    brand: 'feishu',
+    identity: 'user',
+    identities: {
+      user: {
+        status: 'ready',
+        available: true,
+        openId: profile.userOpenId,
+        userName: profile.userName,
+        tokenStatus: 'valid',
+        scope: profile.scope,
+      },
+    },
+  };
+  const [oldStatus] = await call(t, { kind: 'status' });
+  const [newStatus] = await call(t, { kind: 'status' }, { user: nested });
+  assert.equal(newStatus.account, oldStatus.account);
+  assert.equal(newStatus.name, '样例');
+  assert(!JSON.stringify(newStatus).includes(profile.userOpenId));
+  const [saved] = await call(t, {
+    kind: 'save',
+    account: newStatus.account,
+    folder,
+    note,
+  }, { user: nested, accessCheck: { owner: profile.userOpenId, canList: true, canDelete: false } });
+  assert.equal(saved.checked, true);
 });
 
 test('本地助手只转发飞书授权 URL，不暴露设备码，拒绝相似域名', async (t) => {

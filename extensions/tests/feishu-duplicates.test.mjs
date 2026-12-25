@@ -21,7 +21,8 @@ function setup(documents, overrides = {}) {
   const removed = [],
     written = [],
     created = [];
-  let scans = 0;
+  let scans = 0,
+    uploads = 0;
   async function run(args, options) {
     const [, method, path] = args;
     const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1]) : {};
@@ -67,7 +68,7 @@ function setup(documents, overrides = {}) {
       await writeFile(join(options.cwd, file), data);
       return { saved_path: file, size_bytes: data.length };
     }
-    if (method === 'DELETE') {
+    if (method === 'DELETE' && path.startsWith('/open-apis/drive/v1/files/')) {
       assert.equal(params.type, 'docx');
       const token = path.split('/').pop();
       removed.push(token);
@@ -80,17 +81,58 @@ function setup(documents, overrides = {}) {
       documents.newDoc = [];
       return ok({ document: { document_id: 'newDoc' } });
     }
-    if (method === '+media-insert') {
-      const id = args[args.indexOf('--doc') + 1];
-      documents[id] = [...documents[id], full[2]];
-      written.push(id);
+    if (method === 'POST' && path === '/open-apis/drive/v1/medias/upload_all') {
+      const file = args[args.indexOf('--file') + 1];
+      assert(file);
+      assert(options.cwd);
+      uploads++;
+      const failure = overrides.upload?.(uploads, args);
+      if (failure) return failure;
+      return ok({ file_token: 'uploaded' + uploads });
+    }
+    if (method === 'PATCH' && path.endsWith('/blocks/batch_update')) {
+      const id = path.split('/')[5];
+      assert(Array.isArray(data.requests));
+      for (const request of data.requests) {
+        const index = request.block_id.startsWith('newBlock')
+          ? Number(request.block_id.slice('newBlock'.length))
+          : Number(request.block_id);
+        assert(Number.isInteger(index) && documents[id][index]);
+        documents[id][index] = {
+          ...documents[id][index],
+          image: { token: request.replace_image.token },
+        };
+      }
+      return ok({});
+    }
+    if (method === 'DELETE' && path.endsWith('/children/batch_delete')) {
+      const id = path.split('/')[5];
+      const failure = overrides.batchDelete?.(id, data);
+      if (failure) return failure;
+      documents[id].splice(data.start_index, data.end_index - data.start_index);
       return ok({});
     }
     assert(path.endsWith('/children'));
-    const id = path.split('/').at(-2);
-    documents[id] = [...documents[id], ...data.children];
+    const parts = path.split('/');
+    const id = parts[5],
+      parent = parts[7];
+    assert.equal(parent, id);
+    assert.equal(method, 'POST');
+    if (data.index === -1) {
+      const start = documents[id].length;
+      const rows = data.children.map((child, i) => ({ ...child, block_id: 'newBlock' + (start + i) }));
+      documents[id] = [...documents[id], ...data.children];
+      written.push(id);
+      return ok({ children: rows });
+    }
+    assert(Number.isInteger(data.index));
+    const rows = data.children.map((child, i) => ({
+      ...child,
+      block_id: 'newBlock' + (data.index + i),
+    }));
+    documents[id].splice(data.index, 0, ...data.children);
     written.push(id);
-    return ok({});
+    return ok({ children: rows });
   }
   const save = (options = access, read = async () => ({ ext: 'jpg', data: 'YWJj' })) =>
     saveNote(
@@ -103,6 +145,146 @@ function setup(documents, overrides = {}) {
     );
   return { save, created, written, removed };
 }
+
+test('完整稿优先于同长度空图片占位残稿，直接复用完整稿且不改写', async () => {
+  const placeholder = [blocks[0], blocks[1], { block_type: 27, image: {} }, blocks[3]];
+  const docs = { pendingDoc: placeholder, goodDoc: full };
+  const f = setup(docs);
+  const result = await f.save(access, async () => {
+    assert.fail('不应重新取图');
+  });
+  assert.match(result.url, /goodDoc$/);
+  assert.equal(result.reused, true);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
+  assert.deepEqual(f.removed, []);
+  assert(docs.goodDoc.every((row) => row.block_id === undefined));
+});
+
+test('回退链接写入后删除占位限流，再次保存复用同一文档上传并清理多余链接', async () => {
+  const docs = { recoverDoc: structuredClone(blocks) };
+  const behavior = { failUpload: true, failDelete: true };
+  const f = setup(docs, {
+    upload: () => (behavior.failUpload ? { code: 500 } : undefined),
+    batchDelete: () => (behavior.failDelete ? { code: 99991400 } : undefined),
+  });
+  const first = await f.save();
+  assert.match(first.url, /recoverDoc$/);
+  assert.equal(first.missing, 1);
+  assert(first.warning);
+  assert.equal(first.removed, undefined);
+  assert.equal(docs.recoverDoc.length, 5);
+  assert.equal(docs.recoverDoc[2].block_type, 27);
+  assert(!docs.recoverDoc[2].image?.token);
+  assert.equal(docs.recoverDoc[3].block_type, 2);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, []);
+
+  behavior.failUpload = false;
+  behavior.failDelete = false;
+  const readsBefore = docs.recoverDoc.length;
+  const second = await f.save(access, async () => ({ ext: 'jpg', data: 'YWJj' }));
+  assert.match(second.url, /recoverDoc$/);
+  assert.equal(second.resumed, true);
+  assert.equal(second.missing, 0);
+  assert.equal(second.warning, '');
+  assert.equal(docs.recoverDoc.length, 4);
+  assert.equal(docs.recoverDoc[2].image.token, 'uploaded2');
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, []);
+  assert(readsBefore);
+});
+
+test('删除结果不明但实际生效时，下次保存恢复占位、重新绑定并清理原图链接', async () => {
+  const docs = { ambiguousDoc: structuredClone(blocks) };
+  const behavior = { failUpload: true, ambiguousOnce: true };
+  const f = setup(docs, {
+    upload: () => (behavior.failUpload ? { code: 500 } : undefined),
+    batchDelete(id, data) {
+      if (!behavior.ambiguousOnce) return;
+      behavior.ambiguousOnce = false;
+      docs[id].splice(data.start_index, data.end_index - data.start_index);
+      return { code: 99991400 };
+    },
+  });
+  const first = await f.save();
+  assert.match(first.url, /ambiguousDoc$/);
+  assert.equal(first.missing, 1);
+  assert(first.warning);
+  assert.equal(docs.ambiguousDoc.length, 4);
+  assert.equal(docs.ambiguousDoc[2].block_type, 2);
+
+  behavior.failUpload = false;
+  const second = await f.save(access, async () => ({ ext: 'jpg', data: 'YWJj' }));
+  assert.match(second.url, /ambiguousDoc$/);
+  assert.equal(second.missing, 0);
+  assert.equal(second.warning, '');
+  assert.equal(docs.ambiguousDoc.length, 4);
+  assert.equal(docs.ambiguousDoc[2].image.token, 'uploaded2');
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, []);
+});
+
+test('已绑定原图旁遗留的回退链接可恢复清理，不重复取图上传', async () => {
+  const docs = {
+    boundDoc: [
+      blocks[0],
+      blocks[1],
+      { block_type: 27, image: { token: 'boundToken123' } },
+      feishuImageLink(image.src),
+      blocks[3],
+    ],
+  };
+  const f = setup(docs);
+  const result = await f.save(access, async () => assert.fail('不应重新取图'));
+  assert.match(result.url, /boundDoc$/);
+  assert.equal(result.missing, 0);
+  assert.equal(result.warning, '');
+  assert.equal(docs.boundDoc.length, 4);
+  assert.equal(docs.boundDoc[2].image.token, 'boundToken123');
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
+  assert.deepEqual(f.removed, []);
+});
+
+test('恢复状态下原图仍上传失败时保留原配对，不重复插入第二条链接', async () => {
+  const original = [
+    blocks[0],
+    blocks[1],
+    { block_type: 27, image: {} },
+    feishuImageLink(image.src),
+    blocks[3],
+  ];
+  const docs = { recoverDoc: structuredClone(original) };
+  const f = setup(docs, { upload: () => ({ code: 500 }) });
+  const result = await f.save();
+  assert.match(result.url, /recoverDoc$/);
+  assert.equal(result.missing, 1);
+  assert(result.warning);
+  assert.deepEqual(docs.recoverDoc, original);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
+  assert.deepEqual(f.removed, []);
+});
+
+test('非相邻、错位、内容不符或含额外块的残稿不视为可恢复状态', async () => {
+  const placeholder = { block_type: 27, image: {} };
+  const fallback = feishuImageLink(image.src);
+  const cases = [
+    [blocks[0], blocks[1], placeholder, blocks[3], fallback],
+    [blocks[0], placeholder, fallback, blocks[1], blocks[3]],
+    [blocks[0], blocks[1], placeholder, feishuImageLink('https://pbs.twimg.com/media/other.jpg'), blocks[3]],
+    [...full, text('多余')],
+  ];
+  for (const malformed of cases) {
+    const docs = { badDoc: structuredClone(malformed) };
+    const f = setup(docs);
+    const result = await f.save();
+    assert.match(result.url, /newDoc$/);
+    assert.equal(f.created.length, 1);
+    assert.equal(docs.badDoc.length, malformed.length);
+  }
+});
 
 test('跨页找出同目录同名且同原帖的完整文档，复用它，只回收有确证的残本', async () => {
   const docs = {
@@ -136,6 +318,26 @@ test('优先从最长的完整前缀继续写，跳过已经上传的图，完�
   assert.deepEqual(f.written, ['longDoc']);
   assert.deepEqual(docs.longDoc, full);
   assert.deepEqual(f.removed, ['shortDoc']);
+});
+
+test('批量写入留下空图片占位时可续传并补写后文，不重复建档或重新上传已绑定图片', async () => {
+  const docs = { pendingDoc: [blocks[0], blocks[1], { block_type: 27, image: {} }] };
+  const f = setup(docs);
+  let reads = 0;
+  const result = await f.save(access, async () => {
+    reads++;
+    return { ext: 'jpg', data: 'YWJj' };
+  });
+  assert.match(result.url, /pendingDoc/);
+  assert.equal(result.missing, 0);
+  assert.equal(result.resumed, true);
+  assert.equal(result.reused, false);
+  assert.equal(reads, 1);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, ['pendingDoc']);
+  assert.equal(docs.pendingDoc.length, 4);
+  assert.equal(docs.pendingDoc[2].image.token, 'uploaded1');
+  assert.deepEqual(f.removed, []);
 });
 
 test('图片未上传成功、目录读取失败、无授权、原文少于云端或人工变更时不清旧稿', async () => {

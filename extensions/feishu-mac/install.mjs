@@ -86,14 +86,10 @@ function payload(hosts) {
   const cli = findCli();
   const origin = extensionOrigin();
   for (const [command, flags] of [
-    [['api'], ['--data', '--params', '--as']],
+    [['api'], ['--file', '--data', '--params', '--as']],
     [
       ['auth', 'login'],
       ['--json', '--scope'],
-    ],
-    [
-      ['docs', '+media-insert'],
-      ['--file', '--doc', '--as'],
     ],
   ]) {
     const result = spawnSync(cli, [...command, '--help'], { encoding: 'utf8', timeout: 5000 });

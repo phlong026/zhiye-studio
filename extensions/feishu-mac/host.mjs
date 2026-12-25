@@ -111,9 +111,27 @@ function run(args, { cwd, env } = {}) {
 
 async function status(access) {
   const result = await run(['auth', 'status']);
-  const user = result.data || result;
-  if (!user.appId || user.brand !== 'feishu') return { setup: true };
-  if (user.identity !== 'user' || !user.userOpenId || user.tokenStatus === 'expired') return {};
+  const profile = result.data || result;
+  if (!profile.appId || profile.brand !== 'feishu') return { setup: true };
+  // lark-cli 1.0.101 moved the active user fields under identities.user.
+  const nested = profile.identities?.user;
+  const user = nested
+    ? {
+        ...nested,
+        userOpenId: nested.openId,
+        userName: nested.userName,
+        tokenStatus: nested.tokenStatus,
+        scope: nested.scope,
+      }
+    : profile;
+  if (
+    profile.identity !== 'user' ||
+    !user.userOpenId ||
+    user.available === false ||
+    user.status === 'expired' ||
+    user.tokenStatus === 'expired'
+  )
+    return {};
   const granted = new Set(String(user.scope || '').split(' '));
   if (
     scopes.some(
@@ -125,7 +143,7 @@ async function status(access) {
   )
     return { missingScope: true };
   const account = createHash('sha256')
-    .update(user.appId + ':' + user.userOpenId)
+    .update(profile.appId + ':' + user.userOpenId)
     .digest('hex');
   if (access) {
     access.owner = user.userOpenId;
