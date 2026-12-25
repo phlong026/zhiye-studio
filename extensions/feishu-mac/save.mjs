@@ -86,9 +86,9 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
   if (!folder) throw new Error('请先设置飞书文件夹');
   const note = normalize({ ...request.note, timeLabel: request.note?.time || request.note?.timeLabel });
   if (!note?.id) throw new Error('请重新读取原帖');
-  const expected = feishuDocument(note);
+  const expected = feishuDocument(note, new Date(now()));
   expected.previousUrl = request.previousUrl;
-  const { title, blocks, images } = expected;
+  const { title, blocks, images, header = 0 } = expected;
   const call = (args) => execute(run, args, sleep);
   if (access && (!access.canList || !access.owner)) {
     throw Object.assign(new SaveError('请重新登录飞书，授权读取文件夹以避免重复保存。'), { settings: true });
@@ -130,7 +130,9 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
       (await call(api('POST', docPath, { title, folder_token: folder })))?.document?.document_id;
     if (!/^[a-zA-Z0-9]{5,128}$/.test(id || '')) throw new Error();
     url = 'https://www.feishu.cn/docx/' + id;
-    if (!previous?.complete) report({ url, message: previous ? '正在续存正文…' : '正在写入正文…' });
+    if (previous?.legacy) report({ url, message: '正在补齐引用原文…' });
+    else if (!previous?.complete) report({ url, message: previous ? '正在续存正文…' : '正在写入正文…' });
+    const shift = previous?.legacy ? header : 0;
     const placeholders = new Map(
       (previous?.photos || []).map((photo) => [
         photo.index,
@@ -138,16 +140,33 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
           index: photo.index,
           blockId: photo.blockId,
           token: photo.token || '',
-          position: photo.position ?? photo.index,
-          extraIndex: photo.extraIndex,
+          position: (photo.position ?? photo.index) + shift,
+          extraIndex: photo.extraIndex === undefined ? undefined : photo.extraIndex + shift,
         },
       ])
     );
+    const fallbacks = (previous?.fallbacks || []).map((fallback) => ({
+      ...fallback,
+      position: fallback.position + shift,
+    }));
+    if (shift) {
+      await pace(1);
+      const inserted = await call(
+        api(
+          'POST',
+          docPath + '/' + id + '/blocks/' + id + '/children',
+          { index: 0, children: blocks.slice(0, shift) },
+          { client_token: randomUUID(), document_revision_id: -1 }
+        )
+      );
+      if (!Array.isArray(inserted?.children) || inserted.children.length !== shift)
+        throw new Error('飞书未完整返回新建引用块');
+    }
     const unavailable = new Set();
     // An earlier failed cleanup may have removed the empty image block but
     // retained its exact fallback link. Put a placeholder back immediately
     // before that link, leaving the same recoverable pair handled below.
-    for (const fallback of [...(previous?.fallbacks || [])].sort((a, b) => b.position - a.position)) {
+    for (const fallback of fallbacks.sort((a, b) => b.position - a.position)) {
       try {
         const args = api(
           'POST',

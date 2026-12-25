@@ -5,6 +5,7 @@ import { feishuImageLink } from '../x-notes/feishu-blocks.js';
 
 const files = '/open-apis/drive/v1/files';
 const request = (method, path, params) => ['api', method, path, '--as', 'user', '--params', JSON.stringify(params)];
+const saveTime = /^⏰ 剪存时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \(UTC[+-]\d{1,2}(?::\d{2})?\)$/;
 
 async function pages(call, path, params, field) {
   const results = [],
@@ -57,10 +58,16 @@ function sameBlock(row, expected) {
   if ((style?.align && style.align !== 1) || style?.folded) return false;
   const actual = textRuns(row[key]?.elements),
     submitted = textRuns(expected[key].elements);
-  return (
-    !!actual &&
-    actual.length === submitted.length &&
-    actual.every((run, i) => run.signature === submitted[i].signature && run.content === submitted[i].content)
+  if (!actual || !submitted || actual.length !== submitted.length) return false;
+  // 剪存时间随保存时刻变化，只核对固定前缀、时分秒格式和时区，避免重复推送被当成另一篇。
+  const timeBlock =
+    expected.block_type === 15 &&
+    submitted.length === 1 &&
+    saveTime.test(submitted[0].content);
+  return actual.every(
+    (run, i) =>
+      run.signature === submitted[i].signature &&
+      (timeBlock && i === 0 ? saveTime.test(run.content) : run.content === submitted[i].content)
   );
 }
 
@@ -74,145 +81,160 @@ async function inspect(call, id, expected, untouched) {
     page.page?.elements?.map((e) => e.text_run?.content).join('') !== expected.title ||
     (page.children?.length || 0) !== body.length ||
     page.comment_ids?.length ||
-    (!body.length && !(untouched && expected.previousUrl === 'https://www.feishu.cn/docx/' + id)) ||
-    body.length > expected.blocks.length + expected.images.length
+    (!body.length && !(untouched && expected.previousUrl === 'https://www.feishu.cn/docx/' + id))
   )
     return;
   for (const [index, row] of body.entries())
     if (row.parent_id !== id || row.block_id !== page.children[index]) return;
 
   const imageAt = new Map(expected.images.map((image) => [image.index, image]));
-  function imageState(row, expectedBlock) {
-    if (
-      expectedBlock.block_type !== 27 ||
-      row.block_type !== 27 ||
-      row.image?.caption?.content ||
-      row.children?.length ||
-      row.comment_ids?.length
-    )
-      return;
-    const token = row.image?.token || '';
-    if (token && !sameBlock(row, expectedBlock)) return;
-    return { blockId: row.block_id, token };
-  }
-  function isFallback(row, index) {
-    const image = imageAt.get(index);
-    return !!image && sameBlock(row, feishuImageLink(image.src));
-  }
-  function matched(row, index) {
-    const expectedBlock = expected.blocks[index];
-    if (expectedBlock.block_type === 27) {
-      const state = imageState(row, expectedBlock);
-      return state ? { kind: 'image', ...state } : isFallback(row, index) ? { kind: 'fallback' } : null;
+  function inspectContent(offset) {
+    const contentLength = expected.blocks.length - offset;
+    if (contentLength < 0 || body.length > contentLength + expected.images.length) return;
+    function imageState(row, expectedBlock) {
+      if (
+        expectedBlock.block_type !== 27 ||
+        row.block_type !== 27 ||
+        row.image?.caption?.content ||
+        row.children?.length ||
+        row.comment_ids?.length
+      )
+        return;
+      const token = row.image?.token || '';
+      if (token && !sameBlock(row, expectedBlock)) return;
+      return { blockId: row.block_id, token };
     }
-    return sameBlock(row, expectedBlock) ? { kind: 'normal' } : null;
-  }
-
-  let photos = [],
-    fallbacks = [],
-    extras = [],
-    fallback = false;
-
-  if (body.length < expected.blocks.length) {
-    // A prefix may contain already-bound images or finalized fallback links.
-    for (const [index, row] of body.entries()) {
-      const match = matched(row, index);
-      if (!match) return;
-      if (match.kind === 'image')
-        photos.push({ index, blockId: match.blockId, token: match.token, position: index });
-      else if (match.kind === 'fallback') fallback = true;
+    function isFallback(row, index) {
+      const image = imageAt.get(index);
+      return !!image && sameBlock(row, feishuImageLink(image.src));
     }
-  } else {
-    const extraCount = body.length - expected.blocks.length;
-    if (extraCount > expected.images.length) return;
-    // States are keyed by the number of extra fallback blocks consumed. Every
-    // pairing must advance exactly one expected image and two adjacent rows.
-    let states = new Map([[0, { photos: [], fallbacks: [], extras: [], fallback: false }]]);
-    for (let expectedIndex = 0; expectedIndex < expected.blocks.length; expectedIndex++) {
-      const next = new Map();
-      let ambiguous = false;
-      function add(state) {
-        const prior = next.get(state.k);
-        if (prior) {
-          if (JSON.stringify(prior) !== JSON.stringify(state)) ambiguous = true;
-          return;
-        }
-        next.set(state.k, state);
+    function matched(row, index) {
+      const expectedBlock = expected.blocks[offset + index];
+      if (expectedBlock.block_type === 27) {
+        const state = imageState(row, expectedBlock);
+        return state ? { kind: 'image', ...state } : isFallback(row, offset + index) ? { kind: 'fallback' } : null;
       }
-      for (const [k, state] of states) {
-        const actualIndex = expectedIndex + k;
-        const row = body[actualIndex];
-        if (!row) continue;
-        const match = matched(row, expectedIndex);
-        if (match) {
+      return sameBlock(row, expectedBlock) ? { kind: 'normal' } : null;
+    }
+
+    let photos = [],
+      fallbacks = [],
+      extras = [],
+      fallback = false;
+
+    if (body.length < contentLength) {
+      // A prefix may contain already-bound images or finalized fallback links.
+      for (const [index, row] of body.entries()) {
+        const match = matched(row, index);
+        if (!match) return;
+        if (match.kind === 'image')
+          photos.push({
+            index: offset + index,
+            blockId: match.blockId,
+            token: match.token,
+            position: index,
+          });
+        else if (match.kind === 'fallback') fallback = true;
+      }
+    } else {
+      const extraCount = body.length - contentLength;
+      if (extraCount > expected.images.length) return;
+      // States are keyed by the number of extra fallback blocks consumed. Every
+      // pairing must advance exactly one expected image and two adjacent rows.
+      let states = new Map([[0, { photos: [], fallbacks: [], extras: [], fallback: false }]]);
+      for (let index = 0; index < contentLength; index++) {
+        const next = new Map();
+        let ambiguous = false;
+        function add(state) {
+          const prior = next.get(state.k);
+          if (prior) {
+            if (JSON.stringify(prior) !== JSON.stringify(state)) ambiguous = true;
+            return;
+          }
+          next.set(state.k, state);
+        }
+        for (const [k, state] of states) {
+          const actualIndex = index + k;
+          const row = body[actualIndex];
+          if (!row) continue;
+          const match = matched(row, index);
+          if (match) {
+            const copied = {
+              k,
+              photos: [...state.photos],
+              fallbacks: [...state.fallbacks],
+              extras: [...state.extras],
+              fallback: state.fallback || match.kind === 'fallback',
+            };
+            if (match.kind === 'image')
+              copied.photos.push({
+                index: offset + index,
+                blockId: match.blockId,
+                token: match.token,
+                position: actualIndex,
+              });
+            if (match.kind === 'fallback')
+              copied.fallbacks.push({ index: offset + index, position: actualIndex });
+            add(copied);
+          }
+
+          const expectedBlock = expected.blocks[offset + index];
+          if (expectedBlock.block_type !== 27) continue;
+          const image = imageState(row, expectedBlock);
+          const paired = body[actualIndex + 1];
+          if (!image || !paired || !isFallback(paired, offset + index)) continue;
           const copied = {
-            k,
-            photos: [...state.photos],
+            k: k + 1,
+            photos: [
+              ...state.photos,
+              {
+                index: offset + index,
+                blockId: image.blockId,
+                token: image.token,
+                position: actualIndex,
+                extraIndex: actualIndex + 1,
+              },
+            ],
             fallbacks: [...state.fallbacks],
-            extras: [...state.extras],
-            fallback: state.fallback || match.kind === 'fallback',
+            extras: [...state.extras, actualIndex + 1],
+            fallback: true,
           };
-          if (match.kind === 'image')
-            copied.photos.push({
-              index: expectedIndex,
-              blockId: match.blockId,
-              token: match.token,
-              position: actualIndex,
-            });
-          if (match.kind === 'fallback')
-            copied.fallbacks.push({ index: expectedIndex, position: actualIndex });
           add(copied);
         }
-
-        if (expected.blocks[expectedIndex].block_type !== 27) continue;
-        const image = imageState(row, expected.blocks[expectedIndex]);
-        const paired = body[actualIndex + 1];
-        if (!image || !paired || !isFallback(paired, expectedIndex)) continue;
-        const copied = {
-          k: k + 1,
-          photos: [
-            ...state.photos,
-            {
-              index: expectedIndex,
-              blockId: image.blockId,
-              token: image.token,
-              position: actualIndex,
-              extraIndex: actualIndex + 1,
-            },
-          ],
-          fallbacks: [...state.fallbacks],
-          extras: [...state.extras, actualIndex + 1],
-          fallback: true,
-        };
-        add(copied);
+        if (ambiguous || !next.size) return;
+        states = next;
       }
-      if (ambiguous || !next.size) return;
-      states = next;
+      const result = states.get(extraCount);
+      if (!result) return;
+      ({ photos, fallbacks, extras, fallback } = result);
     }
-    const result = states.get(extraCount);
-    if (!result) return;
-    ({ photos, fallbacks, extras, fallback } = result);
+
+    const complete =
+      !fallback &&
+      body.length === contentLength &&
+      photos.length === expected.images.length &&
+      photos.every((photo) => photo.token);
+    const recoverable =
+      fallback &&
+      body.length >= contentLength &&
+      photos.length + fallbacks.length === expected.images.length;
+    return {
+      photos,
+      length: offset + Math.min(body.length, contentLength),
+      extras,
+      fallbacks,
+      fallback,
+      recoverable,
+      complete,
+    };
   }
 
-  const complete =
-    !fallback &&
-    body.length === expected.blocks.length &&
-    photos.length === expected.images.length &&
-    photos.every((photo) => photo.token);
-  const recoverable =
-    fallback &&
-    body.length >= expected.blocks.length &&
-    photos.length + fallbacks.length === expected.images.length;
-  return {
-    id,
-    photos,
-    length: Math.min(body.length, expected.blocks.length),
-    extras,
-    fallbacks,
-    fallback,
-    recoverable,
-    complete,
-  };
+  const current = inspectContent(0);
+  if (current) return { id, ...current, legacy: false };
+  if (expected.header > 0) {
+    const previous = inspectContent(expected.header);
+    if (previous) return { id, ...previous, legacy: true };
+  }
 }
 
 async function sameFolder(call, folder, owner, expected) {

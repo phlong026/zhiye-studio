@@ -125,20 +125,23 @@ test('一次写入图文占位，按原顺序上传原图字节并一次绑定�
     'PATCH ' + docPath + '/Doc98765432/blocks/batch_update',
   ]);
   const body = payload(calls[1]).children;
-  assert.equal(body.length, 4);
+  assert.equal(body.length, 7);
   assert.match(JSON.stringify(body), /2026年12月12日.*上/);
-  assert.deepEqual(body[2], { block_type: 27, image: {} });
-  assert.equal(body[3].text.elements[0].text_run.content, '下');
+  assert.equal(body[0].block_type, 15);
+  assert.match(JSON.stringify(body[0]), /原文链接/);
+  assert.match(JSON.stringify(body[1]), /剪存时间/);
+  assert.deepEqual(body[5], { block_type: 27, image: {} });
+  assert.equal(body[6].text.elements[0].text_run.content, '下');
   assert.deepEqual(uploads[0].body, {
     file_name: 'image.jpg',
-    parent_node: 'block2',
+    parent_node: 'block5',
     parent_type: 'docx_image',
     size: jpg.length,
   });
   assert.equal(uploads[0].file, 'image.jpg');
   assert.deepEqual(uploads[0].bytes, jpg);
   assert.deepEqual(payload(calls[3]).requests, [
-    { block_id: 'block2', replace_image: { token: 'imageTok123' } },
+    { block_id: 'block5', replace_image: { token: 'imageTok123' } },
   ]);
   assert(states.some((state) => state.url === result.url));
   assert(!clock.waits.includes(370) && !clock.waits.includes(720));
@@ -189,11 +192,11 @@ test('多图最多三路并发上传，所有原图字节、位置和绑定顺�
   assert.equal(peak, 3);
   assert.equal(readPeak, 1);
   assert.equal(seen.size, 5);
-  for (let i = 0; i < 5; i++) assert.deepEqual(seen.get('block' + (i + 2)), expected[i]);
+  for (let i = 0; i < 5; i++) assert.deepEqual(seen.get('block' + (i + 5)), expected[i]);
   const bind = fixture.calls.find((args) => args[1] === 'PATCH');
   assert.deepEqual(
     payload(bind).requests.map((entry) => entry.block_id),
-    ['block2', 'block3', 'block4', 'block5', 'block6']
+    ['block5', 'block6', 'block7', 'block8', 'block9']
   );
   assert.equal(payload(bind).requests.length, 5);
   assert(!clock.waits.includes(370) && !clock.waits.includes(720));
@@ -223,14 +226,14 @@ test('图片获取或上传失败，原位写入原图链接并删除空占位�
     });
     assert.equal(inserts.length, 1);
     const fallback = payload(inserts[0]);
-    assert.equal(fallback.index, 3);
+    assert.equal(fallback.index, 6);
     assert.match(JSON.stringify(fallback.children[0]), /图片未能保存，查看原图/);
     assert.equal(
       decodeURIComponent(fallback.children[0].text.elements[0].text_run.text_element_style.link.url),
       image.src
     );
     const remove = fixture.calls.find((args) => args[1] === 'DELETE');
-    assert.deepEqual(payload(remove), { start_index: 2, end_index: 3 });
+    assert.deepEqual(payload(remove), { start_index: 5, end_index: 6 });
     assert.equal(fixture.calls.filter((args) => args[1] === 'PATCH').length, 0);
   }
 });
@@ -262,7 +265,7 @@ test('多批写入单批不超过 50，受限重试沿用同一请求标记，�
   });
   assert.deepEqual(
     batches.map((args) => payload(args).children.length),
-    [50, 50, 50, 16]
+    [50, 50, 50, 19]
   );
   assert.deepEqual(batches[0], batches[1]);
   assert.notDeepEqual(batches[1], batches[2]);
@@ -352,7 +355,7 @@ test('上传素材遇到事务冲突时有限退避重试，仍绑定原图而�
   assert(clock.waits.includes(1200));
   assert.deepEqual(
     payload(fixture.calls.find((args) => args[1] === 'PATCH')).requests,
-    [{ block_id: 'block2', replace_image: { token: 'imageTok123' } }]
+    [{ block_id: 'block5', replace_image: { token: 'imageTok123' } }]
   );
   assert.equal(
     fixture.calls.filter((args) => {

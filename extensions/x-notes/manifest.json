@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "知页 · X 笔记",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA89e7kQP9YgU9iuqa6HZvDPJYlBwTHSrk5SFVdHRZLmutJQdgPVwacOh7Jgcn9hKYmvbwE2N7N4ItN2dmnf5Wajv9FgHgGyNA4rWBCB/sE8Ys73hYdnsDKammEinERN9Hh08oRNf587ru/SvWI21HktV/4cCVfMZf2b1yioSKcYlaPLjdKK18PJULm6vX7Ooz/XLXH52z9MyiQvsw4FcWndl1USfQTwbAVX2LfgRgdvRScoAUyVpWNDawJkKiIXnk8IbnQObsuyiRdvIt9pbc95HZ3fQ1Jb5yQZL3hjM9djlL7BDazjWTLoFaQVvpi7k6DmA5RKjjzhS/ctlJCVIBdwIDAQAB",
   "description": "在 X 主帖详情或首页信息流一键推送到飞书、下载 MP4，按原文顺序预览图文视频，导出 Markdown 和离线 ZIP。",
   "minimum_chrome_version": "111",
