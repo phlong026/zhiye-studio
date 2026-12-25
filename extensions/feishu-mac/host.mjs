@@ -12,6 +12,41 @@ const scopes = [
   'docx:document:write_only',
   'docs:document.media:upload',
 ];
+const loginScopes = [...scopes, 'docs:document.media:download', 'space:document:retrieve', 'space:document:delete'];
+
+// The Go CLI reads HTTPS_PROXY but not the Mac's per-URL routing rules.
+// Ask CFNetwork once per save. Never return addresses, credentials or PAC scripts.
+const macRoute = `
+  ObjC.import("CFNetwork");
+  const url = $.NSURL.URLWithString("https://open.feishu.cn");
+  const proxies = $.CFNetworkCopyProxiesForURL(url, $.CFNetworkCopySystemProxySettings());
+  const first = ObjC.deepUnwrap(ObjC.castRefToObject(proxies))[0];
+  first && first.kCFProxyTypeKey === "kCFProxyTypeHTTPS" &&
+    first.kCFProxyHostNameKey === "127.0.0.1" &&
+    !("kCFProxyUsernameKey" in first) && !("kCFProxyPasswordKey" in first)
+    ? first.kCFProxyPortNumberKey : 0;
+`;
+
+async function saveEnvironment() {
+  if (
+    process.platform !== 'darwin' ||
+    Object.keys(process.env).some((key) =>
+      ['https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'].includes(key.toLowerCase())
+    )
+  )
+    return process.env;
+  const port = await new Promise((resolve) => {
+    execFile(
+      '/usr/bin/osascript',
+      ['-l', 'JavaScript', '-e', macRoute],
+      { timeout: 1500, killSignal: 'SIGKILL', maxBuffer: 4096 },
+      (error, out) => resolve(error ? 0 : Number(out))
+    );
+  });
+  return Number.isInteger(port) && port > 0 && port <= 65535
+    ? { ...process.env, HTTPS_PROXY: 'http://127.0.0.1:' + port }
+    : process.env;
+}
 
 function send(message) {
   const body = Buffer.from(JSON.stringify(message));
@@ -55,12 +90,12 @@ async function readImage(index) {
 }
 
 // Never forward raw CLI diagnostics. They may include request content or user identifiers.
-function run(args, { cwd } = {}) {
+function run(args, { cwd, env } = {}) {
   return new Promise((resolve) => {
     execFile(
       cli,
       args,
-      { cwd, timeout: 90000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 },
+      { cwd, env, timeout: 90000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024 },
       (error, out, err) => {
         try {
           const response = JSON.parse(out || err);
@@ -74,7 +109,7 @@ function run(args, { cwd } = {}) {
   });
 }
 
-async function status() {
+async function status(access) {
   const result = await run(['auth', 'status']);
   const user = result.data || result;
   if (!user.appId || user.brand !== 'feishu') return { setup: true };
@@ -92,11 +127,17 @@ async function status() {
   const account = createHash('sha256')
     .update(user.appId + ':' + user.userOpenId)
     .digest('hex');
+  if (access) {
+    access.owner = user.userOpenId;
+    access.canList =
+      granted.has('space:document:retrieve') || granted.has('drive:drive:readonly') || granted.has('drive:drive');
+    access.canDelete = granted.has('space:document:delete') || granted.has('drive:drive');
+  }
   return { account, name: user.userName || '已登录' };
 }
 
 async function login() {
-  const child = spawn(cli, ['auth', 'login', '--json', '--scope', scopes.join(' ')], {
+  const child = spawn(cli, ['auth', 'login', '--json', '--scope', loginScopes.join(' ')], {
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 240000,
     killSignal: 'SIGKILL',
@@ -135,7 +176,8 @@ async function handle(request) {
   }
   if (request?.kind === 'login' || request?.kind === 'status') return { kind: 'done', ...(await status()) };
   if (request?.kind !== 'save') return { kind: 'error', message: '未知操作' };
-  const user = await status();
+  const access = {};
+  const user = await status(access);
   if (!user.account || user.account !== request.account) {
     return {
       kind: 'error',
@@ -144,7 +186,10 @@ async function handle(request) {
     };
   }
   try {
-    const result = await saveNote(request, run, readImage, (state) => send({ kind: 'progress', ...state }));
+    const env = await saveEnvironment();
+    const invoke = (args, options) => run(args, { ...options, env });
+    const report = (state) => send({ kind: 'progress', ...state });
+    const result = await saveNote(request, invoke, readImage, report, undefined, access);
     return { kind: 'done', ...result };
   } catch (e) {
     if (e instanceof SaveError) return { kind: 'error', settings: !!e.settings, message: e.message };

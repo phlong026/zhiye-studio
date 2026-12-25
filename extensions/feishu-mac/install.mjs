@@ -24,6 +24,7 @@ const launcher = join(root, 'launch');
 const modules = [
   'feishu-mac/host.mjs',
   'feishu-mac/save.mjs',
+  'feishu-mac/duplicates.mjs',
   'x-notes/shared.js',
   'x-notes/layout.js',
   'x-notes/feishu-blocks.js',

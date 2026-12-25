@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
@@ -17,7 +17,7 @@ const profile = {
   identity: 'user',
   tokenStatus: 'valid',
   scope:
-    'docx:document:create docx:document:readonly docx:document:write_only docs:document.media:upload offline_access',
+    'docx:document:create docx:document:readonly docx:document:write_only docs:document.media:upload offline_access space:document:retrieve',
 };
 const note = {
   url: 'https://x.com/test/status/12345',
@@ -29,11 +29,18 @@ const note = {
 const fake = `#!/usr/bin/env node
 const args = process.argv.slice(2);
 const print = o => console.log(JSON.stringify(o));
+if (process.env.CHECK_PROXY !== undefined) {
+  const expected = args[0] === 'auth' ? process.env.AUTH_PROXY : process.env.CHECK_PROXY;
+  if ((process.env.HTTPS_PROXY || '') !== expected) process.exit(42);
+}
 if(args[1]==='status') print(JSON.parse(process.env.MOCK_PROFILE));
 else if(args[1]==='login'){
+  const scopes = args[args.indexOf('--scope') + 1].split(' ');
+  if (!['space:document:retrieve', 'space:document:delete'].every(s => scopes.includes(s))) process.exit(42);
   print({event:'device_authorization',verification_uri_complete:process.env.MOCK_LOGIN,device_code:'do-not-return'});
   print({event:'authorization_complete'});
 } else if (args[1]==='+media-insert') print({ok:true});
+else if (args[1]==='GET' && args[2]==='/open-apis/drive/v1/files') print({code:0,data:{files:[],has_more:false}});
 else if (args[2]==='/open-apis/docx/v1/documents') print({code:0,data:{document:{document_id:'testDoc123'}}});
 else if(args[2]?.endsWith('/children')) print({code:0, data:{children:[]}});
 else process.exit(3);`;
@@ -44,12 +51,57 @@ function frame(message) {
   head.writeUInt32LE(data.length);
   return Buffer.concat([head, data]);
 }
-async function call(t, request, { sender = origin, login = 'https://accounts.feishu.cn/device', user = profile } = {}) {
+async function call(
+  t,
+  request,
+  { sender = origin, login = 'https://accounts.feishu.cn/device', user = profile, route, accessCheck } = {}
+) {
   const cwd = await mkdtemp(join(tmpdir(), 'zy-test-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const cli = join(cwd, 'fake-lark');
   await writeFile(cli, fake, { mode: 0o700 });
-  const child = spawn(process.execPath, [host, sender], {
+  const preload = join(cwd, 'mock-network.mjs');
+  if (route) {
+    // Execute only the bundled lookup against a simulated macOS proxy decision.
+    await writeFile(
+      preload,
+      `
+      import cp from 'node:child_process';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { runInNewContext } from 'node:vm';
+      const original = cp.execFile;
+      cp.execFile = (file, args, opts, done) => {
+        if (file !== '/usr/bin/osascript') return original(file, args, opts, done);
+        if (opts.timeout > 2000 || !opts.timeout) throw new Error('missing timeout');
+        const decision = JSON.parse(process.env.MOCK_NETWORK);
+        if (!decision) return done(new Error('lookup failed'), '');
+        const ObjC = { import() {}, deepUnwrap: v => v, castRefToObject: v => v };
+        const $ = {
+          CFNetworkCopySystemProxySettings: () => ({}), NSURL: { URLWithString: s => s },
+          CFNetworkCopyProxiesForURL: url => url === 'https://open.feishu.cn' ? [decision] : [],
+        };
+        done(null, String(runInNewContext(args.at(-1), { ObjC, $ })));
+      };
+      syncBuiltinESMExports();
+    `
+    );
+  }
+  const entry = accessCheck ? join(cwd, 'host.mjs') : host;
+  if (accessCheck) {
+    await copyFile(host, entry);
+    await writeFile(
+      join(cwd, 'save.mjs'),
+      `
+      import assert from 'node:assert/strict';
+      export class SaveError extends Error {}
+      export function saveNote(...args) {
+        assert.deepEqual(args[5], ${JSON.stringify(accessCheck)});
+        return { checked: true };
+      }
+    `
+    );
+  }
+  const child = spawn(process.execPath, [...(route ? ['--import', preload] : []), entry, sender], {
     cwd,
     timeout: 8000,
     env: {
@@ -58,6 +110,14 @@ async function call(t, request, { sender = origin, login = 'https://accounts.fei
       ZHIYE_LARK_CLI: cli,
       MOCK_PROFILE: JSON.stringify(user),
       MOCK_LOGIN: login,
+      ...(route
+        ? {
+            ...route.env,
+            MOCK_NETWORK: JSON.stringify(route.decision),
+            CHECK_PROXY: route.expected,
+            AUTH_PROXY: route.env?.HTTPS_PROXY || '',
+          }
+        : { NO_PROXY: '*' }),
     },
   });
   const frames = [],
@@ -82,6 +142,63 @@ async function call(t, request, { sender = origin, login = 'https://accounts.fei
   assert.equal(buffer.length, 0);
   return frames;
 }
+
+test('去重权限和所有者只来自本机登录信息，原有账号仍可使用且不暴露用户 ID', async (t) => {
+  for (const [extra, canList, canDelete] of [
+    ['', false, false],
+    ['space:document:retrieve', true, false],
+    ['drive:drive:readonly', true, false],
+    ['space:document:delete', false, true],
+    ['space:document:retrieve space:document:delete', true, true],
+    ['drive:drive', true, true],
+  ]) {
+    const user = { ...profile, scope: profile.scope.replace('space:document:retrieve', extra) };
+    const [status] = await call(t, { kind: 'status' }, { user });
+    assert(status.account);
+    assert(!JSON.stringify(status).includes(user.userOpenId));
+    const [result] = await call(
+      t,
+      {
+        kind: 'save',
+        account: status.account,
+        folder,
+        note,
+        canList: true,
+        canDelete: true,
+        owner: 'wrong',
+      },
+      { user, accessCheck: { owner: user.userOpenId, canList, canDelete } }
+    );
+    assert.equal(result.checked, true, extra);
+  }
+});
+
+test(
+  '仅本次飞书写入跟随系统给飞书指定的本机 HTTPS 代理，保留显式设置，失败时沿用原环境',
+  { skip: process.platform !== 'darwin' },
+  async (t) => {
+    const [status] = await call(t, { kind: 'status' });
+    const local = {
+      kCFProxyTypeKey: 'kCFProxyTypeHTTPS',
+      kCFProxyHostNameKey: '127.0.0.1',
+      kCFProxyPortNumberKey: 8765,
+    };
+    for (const route of [
+      { decision: local, expected: 'http://127.0.0.1:8765' },
+      { decision: local, env: { HTTPS_PROXY: 'http://localhost:3456' }, expected: 'http://localhost:3456' },
+      { decision: local, env: { no_proxy: 'open.feishu.cn' }, expected: '' },
+      { decision: { ...local, kCFProxyHostNameKey: 'outside.invalid' }, expected: '' },
+      { decision: { ...local, kCFProxyTypeKey: 'kCFProxyTypeAutoConfigurationURL' }, expected: '' },
+      { decision: { ...local, kCFProxyUsernameKey: 'test' }, expected: '' },
+      { decision: { ...local, kCFProxyPortNumberKey: 65536 }, expected: '' },
+      { decision: null, expected: '' },
+    ]) {
+      const rows = await call(t, { kind: 'save', folder, account: status.account, note }, { route });
+      assert.equal(rows.at(-1).kind, 'done', JSON.stringify(route));
+      assert.equal(rows.at(-1).missing, 0);
+    }
+  }
+);
 
 test('本地助手严格校验插件来源、飞书账号和登录状态，拒绝任意指令', async (t) => {
   assert.deepEqual(await call(t, { kind: 'status' }, { sender: 'chrome-extension://other/' }), []);
@@ -115,9 +232,10 @@ test('本地助手只转发飞书授权 URL，不暴露设备码，拒绝相似�
 test('长连接中传递图片，进度和成功消息带真实返回的文档 ID', async (t) => {
   const [status] = await call(t, { kind: 'status' });
   const rows = await call(t, { kind: 'save', folder, account: status.account, note });
+  assert(rows.some((r) => r.kind === 'progress' && r.url === 'https://www.feishu.cn/docx/testDoc123'));
   assert.deepEqual(
-    rows.map((r) => r.kind),
-    ['progress', 'progress', 'image', 'done']
+    rows.filter((r) => r.kind !== 'progress').map((r) => r.kind),
+    ['image', 'done']
   );
   assert.equal(rows.at(-1).url, 'https://www.feishu.cn/docx/testDoc123');
   assert.equal(rows.at(-1).missing, 0);

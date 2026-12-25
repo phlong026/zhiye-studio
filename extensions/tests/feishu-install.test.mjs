@@ -47,7 +47,7 @@ function fixture(t) {
   mkdirSync(bin, { recursive: true });
   // A symlink would leave process.execPath pointing at the developer's real npm installation.
   copyFileSync(process.execPath, node, constants.COPYFILE_FICLONE);
-  for (const file of ['安装飞书助手.command', 'install.mjs']) {
+  for (const file of ['安装飞书助手.command', 'install.mjs', 'duplicates.mjs']) {
     copyFileSync(new URL('../feishu-mac/' + file, import.meta.url), join(src, file));
   }
   put(
@@ -85,7 +85,7 @@ test('双击安装在 GUI PATH 下找到 nvm，仅注册现有浏览器，重装
   for (const path of [installed, file, host.path, join(installed, 'feishu-mac/host.mjs')]) {
     assert.equal(statSync(path).mode & 0o077, 0);
   }
-  assert.deepEqual(readdirSync(join(installed, 'feishu-mac')).sort(), ['host.mjs', 'save.mjs']);
+  assert.deepEqual(readdirSync(join(installed, 'feishu-mac')).sort(), ['duplicates.mjs', 'host.mjs', 'save.mjs']);
   assert.deepEqual(readdirSync(join(installed, 'x-notes')).sort(), [
     'feishu-blocks.js',
     'feishu-folder.js',
@@ -175,6 +175,7 @@ test('实际运行时文件可从安装目录独立加载，拒绝非本扩展�
   for (const file of [
     'feishu-mac/host.mjs',
     'feishu-mac/save.mjs',
+    'feishu-mac/duplicates.mjs',
     'x-notes/manifest.json',
     'x-notes/shared.js',
     'x-notes/layout.js',

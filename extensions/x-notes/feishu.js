@@ -91,6 +91,10 @@ export function assistant(request, progress = () => {}) {
               url: link,
               message: msg.message || '',
               missing: msg.missing || 0,
+              reused: !!msg.reused,
+              resumed: !!msg.resumed,
+              removed: msg.removed || 0,
+              warning: msg.warning || '',
               settings: !!msg.settings,
             });
           } else fail();
@@ -135,8 +139,13 @@ export function saveToFeishu({ note, config }) {
     }
   }
   const task = (async () => {
-    await remember({ kind: 'progress', message: '正在创建飞书文档…' });
-    const result = await assistant({ kind: 'save', folder: config.folder, account: config.account, note }, remember);
+    const prior = (await chrome.storage.session.get(key))[key];
+    const previousUrl = docLink(prior?.url);
+    await remember({ kind: 'progress', message: '正在连接飞书…', url: previousUrl });
+    const result = await assistant(
+      { kind: 'save', folder: config.folder, account: config.account, note, previousUrl },
+      remember
+    );
     await remember(result);
     return result;
   })().finally(() => active.delete(key));

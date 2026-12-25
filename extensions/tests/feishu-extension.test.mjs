@@ -205,6 +205,13 @@ test('首次只配置文件夹，保存时只发当前预览，关页后完成�
   assert.equal(el('feishuLink').href, documentUrl);
   assert.equal(el('feishuLink').hidden, false);
   assert.match(el('feishuStatus').textContent, /1 张/);
+  assert.doesNotMatch(el('feishuLabel').textContent, /再存一份/);
+  el('feishu').click();
+  await waitFor(() => connected.length > start + 2);
+  connected.at(-1).onMessage.fire({ kind: 'done', url: documentUrl, reused: true, removed: 1 });
+  await tick();
+  assert.match(el('feishuStatus').textContent, /已有完整文档/);
+  assert.match(el('feishuStatus').textContent, /1 份/);
 });
 
 test('即使最后一次写入浏览器状态失败，也不能丢失已成功的文档链接', async (t) => {

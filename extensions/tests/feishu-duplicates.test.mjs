@@ -1,0 +1,205 @@
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { saveNote } from '../feishu-mac/save.mjs';
+import { normalize } from '../x-notes/layout.js';
+import { feishuDocument, feishuImageLink } from '../x-notes/feishu-blocks.js';
+
+const folder = 'folder12345',
+  title = '同名长文',
+  owner = 'owner1';
+const access = { owner, canList: true, canDelete: true };
+const image = { type: 'image', src: 'https://pbs.twimg.com/media/abc.jpg' };
+const text = (value) => ({ type: 'p', runs: [{ text: value }] });
+const note = { url: 'https://x.com/writer/status/1234', title, blocks: [text('甲'), image, text('乙')] };
+const { blocks } = feishuDocument(normalize(note));
+const full = [blocks[0], blocks[1], { block_type: 27, image: { token: 'image' } }, blocks[3]];
+const partial = full.slice(0, 2);
+
+function setup(documents, overrides = {}) {
+  const removed = [],
+    written = [],
+    created = [];
+  let scans = 0;
+  async function run(args, options) {
+    const [, method, path] = args;
+    const params = args.includes('--params') ? JSON.parse(args[args.indexOf('--params') + 1]) : {};
+    const data = args.includes('--data') ? JSON.parse(args[args.indexOf('--data') + 1]) : {};
+    const ok = (v) => ({ code: 0, data: v });
+    if (method === 'GET' && path === '/open-apis/drive/v1/files') {
+      assert.equal(params.folder_token, folder);
+      if (overrides.failList) return { code: 99991672 };
+      if (!params.page_token) {
+        overrides.scan?.(++scans, documents);
+        return ok({ files: [], has_more: true, next_page_token: '2' });
+      }
+      assert.equal(params.page_token, '2');
+      return ok({
+        files: Object.keys(documents).map((token) => ({
+          type: 'docx',
+          name: title,
+          owner_id: owner,
+          parent_token: folder,
+          token,
+          modified_time: '11',
+          ...overrides[token],
+        })),
+        has_more: false,
+      });
+    }
+    if (method === 'GET' && path.endsWith('/blocks')) {
+      const id = path.split('/').at(-2);
+      const children = documents[id].map((b, i) => ({ ...b, block_id: String(i), parent_id: id }));
+      const page = {
+        block_id: id,
+        block_type: 1,
+        page: { elements: [{ text_run: { content: title } }] },
+        children: children.map((b) => b.block_id),
+      };
+      return params.page_token
+        ? ok({ items: children, has_more: false })
+        : ok({ items: [page], has_more: true, page_token: 'p2' });
+    }
+    if (method === 'GET' && path.endsWith('/download')) {
+      const file = args[args.indexOf('--output') + 1];
+      const data = overrides.identical ? 'photo' : path;
+      await writeFile(join(options.cwd, file), data);
+      return { saved_path: file, size_bytes: data.length };
+    }
+    if (method === 'DELETE') {
+      assert.equal(params.type, 'docx');
+      const token = path.split('/').pop();
+      removed.push(token);
+      if (overrides.failDelete) return { code: overrides.deleteCode || 99991672 };
+      delete documents[token];
+      return ok({});
+    }
+    if (path?.endsWith('/documents')) {
+      created.push(data);
+      documents.newDoc = [];
+      return ok({ document: { document_id: 'newDoc' } });
+    }
+    if (method === '+media-insert') {
+      const id = args[args.indexOf('--doc') + 1];
+      documents[id] = [...documents[id], full[2]];
+      written.push(id);
+      return ok({});
+    }
+    assert(path.endsWith('/children'));
+    const id = path.split('/').at(-2);
+    documents[id] = [...documents[id], ...data.children];
+    written.push(id);
+    return ok({});
+  }
+  const save = (options = access, read = async () => ({ ext: 'jpg', data: 'YWJj' })) =>
+    saveNote(
+      { folder, note, previousUrl: overrides.previousUrl },
+      run,
+      read,
+      () => {},
+      async () => {},
+      options
+    );
+  return { save, created, written, removed };
+}
+
+test('跨页找出同目录同名且同原帖的完整文档，复用它，只回收有确证的残本', async () => {
+  const docs = {
+    badDoc: partial,
+    goodDoc: full,
+    otherDoc: [...partial, text('修改')],
+    blankDoc: [],
+    movedDoc: partial,
+    sharedDoc: partial,
+    manualDoc: [blocks[0], { ...blocks[1], children: ['comment'] }],
+    otherSource: [{ ...blocks[0], text: { elements: [{ text_run: { content: '无来源' } }] } }],
+    fallback: [...partial, feishuImageLink(image.src), blocks[3]],
+    extraFull: full,
+  };
+  const f = setup(docs, { movedDoc: { parent_token: 'other' }, sharedDoc: { owner_id: 'other' } });
+  const result = await f.save();
+  assert.match(result.url, /goodDoc|extraFull/);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, []);
+  assert.deepEqual(f.removed.sort(), ['badDoc', 'fallback']);
+  assert.equal(result.removed, 2);
+  assert(result.reused);
+});
+
+test('优先从最长的完整前缀继续写，跳过已经上传的图，完成后核对再清理', async () => {
+  const docs = { shortDoc: partial, longDoc: full.slice(0, 3) };
+  const f = setup(docs);
+  const result = await f.save(access, async () => assert.fail('不应重新取图'));
+  assert.match(result.url, /longDoc/);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.written, ['longDoc']);
+  assert.deepEqual(docs.longDoc, full);
+  assert.deepEqual(f.removed, ['shortDoc']);
+});
+
+test('图片未上传成功、目录读取失败、无授权、原文少于云端或人工变更时不清旧稿', async () => {
+  const f = setup({ badDoc: partial, tinyDoc: full.slice(0, 1) });
+  const result = await f.save(access, async () => null);
+  assert.equal(result.missing, 1);
+  assert.deepEqual(f.removed, []);
+  for (const noList of [false, true]) {
+    const g = setup({}, { failList: noList });
+    await assert.rejects(g.save({ ...access, canList: noList }));
+    assert.deepEqual(g.created, []);
+  }
+  for (const changed of ['edit', 'unauthorized', 'deleteFailed', 'longer']) {
+    const docs = { goodDoc: full, badDoc: changed === 'longer' ? [...full, blocks[1]] : partial };
+    const f = setup(docs, {
+      failDelete: changed === 'deleteFailed',
+      scan(i, d) {
+        if (i === 2 && changed === 'edit') d.badDoc = [...partial, blocks[3]];
+      },
+    });
+    const res = await f.save({ ...access, canDelete: changed !== 'unauthorized' });
+    assert.match(res.url, /goodDoc/);
+    assert('badDoc' in docs);
+    if (changed === 'deleteFailed') assert(res.warning);
+    else assert.deepEqual(f.removed, []);
+  }
+});
+
+test('删除限流后不盲重试，文档移动或手动替换图片时停止清理', async () => {
+  const d = setup({ goodDoc: full, badDoc: partial }, { failDelete: true, deleteCode: 429 });
+  await d.save();
+  assert.deepEqual(d.removed, ['badDoc']);
+  const opts = {
+    scan(i) {
+      if (i === 3) opts.badDoc = { parent_token: 'changed' };
+    },
+  };
+  const moved = setup({ goodDoc: full, badDoc: partial }, opts);
+  await moved.save();
+  assert.deepEqual(moved.removed, []);
+  const different = setup({ goodDoc: full, badDoc: [...partial, { block_type: 27, image: { token: 'different' } }] });
+  await different.save();
+  assert.deepEqual(different.removed, []);
+});
+
+test('仅续存当前任务确认过且没有编辑记录的空稿，保留无关空文档', async () => {
+  const docs = { blankDoc: [], otherBlank: [] };
+  const f = setup(docs, {
+    previousUrl: 'https://www.feishu.cn/docx/blankDoc',
+    blankDoc: { created_time: '11' },
+    otherBlank: { created_time: '11' },
+  });
+  const r = await f.save();
+  assert.match(r.url, /blankDoc$/);
+  assert.equal(docs.blankDoc.length, 4);
+  assert.deepEqual(f.created, []);
+  assert.deepEqual(f.removed, []);
+});
+
+test('两次独立上传的图片凭据不同，确认为同一文件后才允许清理', async () => {
+  const f = setup(
+    { goodDoc: full, badDoc: [...partial, { block_type: 27, image: { token: 'reupload' } }] },
+    { identical: true }
+  );
+  await f.save();
+  assert.deepEqual(f.removed, ['badDoc']);
+});

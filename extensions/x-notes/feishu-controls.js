@@ -34,15 +34,26 @@ export function feishuControls() {
     const done = state?.kind === 'done';
     const failed = state?.kind === 'error';
     button.disabled = writing;
-    get('Label').textContent = writing ? '正在保存…' : done || state?.url ? '再存一份到飞书' : '保存到飞书云文档';
+    get('Label').textContent = writing
+      ? '正在保存…'
+      : done && !state.missing
+        ? '检查重复文档'
+        : state?.url
+          ? '重试保存到飞书'
+          : '保存到飞书云文档';
     status.classList.toggle('problem', failed || !!state?.missing);
     status.textContent = done
       ? state.missing
         ? '已保存，' + state.missing + ' 张图片改为原图链接。'
-        : '已保存到飞书。'
+        : state.reused
+          ? '已有完整文档，已直接使用。'
+          : state.resumed
+            ? '已接着上次的进度保存完成。'
+            : '已保存到飞书。'
       : writing
         ? state.message + ' 可关闭此页。'
         : state?.message || (config ? '' : '首次使用请先连接飞书并指定文件夹。');
+    if (state?.removed) status.textContent += '已将 ' + state.removed + ' 份残本移入回收站。';
     if (state?.warning) status.textContent += state.warning;
     const url = docLink(state?.url);
     link.hidden = !url || writing;

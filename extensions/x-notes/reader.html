@@ -80,10 +80,10 @@
       <div id="feishuAccount" role="status">正在检查本机飞书助手…</div>
       <button id="feishuLogin" hidden>登录飞书</button>
     </div>
-    <p id="feishuLoginHint" class="hint" hidden>本次登录申请云文档、图片和续期权限，会替换本机飞书 CLI 的当前授权。其他工具可能需要重新授权。</p>
+    <p id="feishuLoginHint" class="hint" hidden>本次登录申请云文档、图片上传与核对、文件夹清单、删除残本和续期权限，会替换本机飞书 CLI 的当前授权。其他工具可能需要重新授权。</p>
     <label for="feishuFolder">默认保存文件夹</label>
     <input id="feishuFolder" type="text" spellcheck="false" autocomplete="off" placeholder="粘贴飞书文件夹链接或 Token" aria-describedby="folderHelp" autofocus>
-    <p id="folderHelp" class="hint">请使用你有编辑权限的云空间文件夹。每次点击保存会新建一篇可编辑文档，保留图文顺序，视频以原帖链接展示。</p>
+    <p id="folderHelp" class="hint">同一文件夹内会复用同名同来源的完整文档。你名下可确认的残本会在核对完整后移入回收站。</p>
     <p id="feishuError" role="alert"></p>
     <div class="feishu-actions">
       <button id="feishuForget" hidden>清除设置</button>

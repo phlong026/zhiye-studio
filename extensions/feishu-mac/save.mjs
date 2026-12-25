@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
+import { matchingNotes, cleanPartial } from './duplicates.mjs';
 import { normalize } from '../x-notes/layout.js';
 import { feishuDocument, feishuImageLink } from '../x-notes/feishu-blocks.js';
 import { feishuFolder } from '../x-notes/feishu-folder.js';
@@ -32,7 +33,7 @@ async function execute(run, args, sleep, options) {
     const result = await run(args, options);
     const code = result?.code ?? result?.error?.code;
     // A media command spans multiple requests and may have already changed the document.
-    if (args[0] === 'api' && attempt < 2 && [99991400, 429, 1770036].includes(code)) {
+    if (args[0] === 'api' && args[1] !== 'DELETE' && attempt < 2 && [99991400, 429, 1770036].includes(code)) {
       await sleep(1200 * 2 ** attempt);
       continue;
     }
@@ -60,20 +61,29 @@ async function insertImage(run, id, media, sleep) {
   }
 }
 
-export async function saveNote(request, run, readImage, report, sleep = wait) {
+export async function saveNote(request, run, readImage, report, sleep = wait, access) {
   const folder = feishuFolder(request.folder);
   if (!folder) throw new Error('请先设置飞书文件夹');
   const note = normalize({ ...request.note, timeLabel: request.note?.time || request.note?.timeLabel });
   if (!note?.id) throw new Error('请重新读取原帖');
-  const { title, blocks, images } = feishuDocument(note);
+  const expected = feishuDocument(note);
+  expected.previousUrl = request.previousUrl;
+  const { title, blocks, images } = expected;
+  const call = (args) => execute(run, args, sleep);
+  if (access && (!access.canList || !access.owner)) {
+    throw Object.assign(new SaveError('请重新登录飞书，授权读取文件夹以避免重复保存。'), { settings: true });
+  }
+  if (access) report({ message: '正在核对文件夹里的同名文档…' });
+  const matches = access ? await matchingNotes(call, folder, access.owner, expected) : [];
+  const previous = matches.find((d) => !d.fallback);
+  const start = previous?.length || 0;
   let url,
     missing = 0;
   try {
-    const doc = await execute(run, api(docPath, { title, folder_token: folder }), sleep);
-    const id = doc?.document?.document_id;
+    const id = previous?.id || (await call(api(docPath, { title, folder_token: folder })))?.document?.document_id;
     if (!/^[a-zA-Z0-9]{5,128}$/.test(id || '')) throw new Error();
     url = 'https://www.feishu.cn/docx/' + id;
-    report({ url, message: '正在写入正文…' });
+    if (!previous?.complete) report({ url, message: previous ? '正在续存正文…' : '正在写入正文…' });
     let batch = [],
       size = 0;
     async function flush() {
@@ -86,14 +96,15 @@ export async function saveNote(request, run, readImage, report, sleep = wait) {
       await sleep(370);
     }
     // +media-insert appends, so flush preceding text before each image.
-    let imageIndex = 0;
-    for (const [i, block] of blocks.entries()) {
-      let item = block;
+    let imageIndex = images.filter((m) => m.index < start).length;
+    for (let i = start; i < blocks.length; i++) {
+      let item = blocks[i];
       if (images[imageIndex]?.index === i) {
         await flush();
         const index = imageIndex++;
-        report({ url, message: '正在转存图片 ' + imageIndex + ' / ' + images.length + '…' });
+        report({ url, message: '正在读取原图 ' + imageIndex + ' / ' + images.length + '…' });
         const media = await readImage(index);
+        if (media) report({ url, message: '正在上传飞书 ' + imageIndex + ' / ' + images.length + '…' });
         try {
           if (await insertImage(run, id, media, sleep)) {
             await sleep(720);
@@ -113,7 +124,8 @@ export async function saveNote(request, run, readImage, report, sleep = wait) {
       size += bytes;
     }
     await flush();
-    return { url, missing };
+    const cleanup = missing || !access ? {} : await cleanPartial(call, folder, access, expected, matches, id, run);
+    return { url, missing, reused: !!previous?.complete, resumed: !!previous && !previous.complete, ...cleanup };
   } catch (error) {
     if (!url && error instanceof SaveError) throw error;
     throw Object.assign(
