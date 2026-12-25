@@ -1,0 +1,37 @@
+.note {
+  font: 17px/1.78 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  margin: 0 auto;
+  max-width: 720px;
+  padding: 36px clamp(18px, 5vw, 52px) 52px;
+  color: #1b2725;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+.note a { color: #126c59; text-decoration: none; }
+.note a:hover { text-decoration: underline; }
+.note .title { font-size: clamp(24px, 3vw, 36px); letter-spacing: -.6px; margin: 0 0 16px; line-height: 1.34; }
+.note .byline { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 14px; color: #61716e; border-bottom: 1px solid #e6ebe9; padding-bottom: 19px; margin-bottom: 22px; }
+.note .byline a { margin-left: auto; font-size: 13px; }
+.note p, .note li { white-space: pre-wrap; }
+.note p, .note ul, .note ol { margin: 0 0 1em; }
+.note ul, .note ol { padding-left: 1.5em; }
+.note li { margin: .3em 0; }
+.note :is(h1,h2,h3,h4,h5,h6) { line-height: 1.42; margin: 1.3em 0 .55em; }
+.note h1 { font-size: 1.65em; }
+.note h2 { font-size: 1.4em; }
+.note h3 { font-size: 1.2em; }
+.note hr { border: 0; border-top: 1px solid #dbe3e0; margin: 2em 0; }
+.note blockquote { margin: 1.1em 0; padding: 8px 18px; border-left: 3px solid #8aa69c; color: #536861; white-space: pre-wrap; }
+.note pre { background: #f3f6f5; border-radius: 8px; padding: 18px; overflow-x: auto; line-height: 1.5; }
+.note code { background: #f3f6f5; border-radius: 4px; font-size: .9em; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.note figure, .note .gallery { margin: 1.2em 0; scroll-margin-top: 100px; }
+.note img, .note video { display: block; width: 100%; max-height: 82vh; border-radius: 12px; object-fit: contain; }
+.note video { background: #13191b; min-height: 140px; }
+.note .gallery { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); overflow: hidden; border-radius: 12px; gap: 3px; }
+.note .gallery figure { display: grid; align-items: center; margin: 0; min-width: 0; background: #f3f6f5; }
+.note .count-3 figure:first-child { grid-row: span 2; }
+.note .gallery :is(img, video) { border-radius: 0; max-height: 54vh; }
+.note figcaption { color: #60736c; text-align: center; font-size: 14px; margin: -10px 0 16px; }
+.note .missing, .note .notice { background: #fcf4e8; font-size: 14px; color: #885318; border-radius: 8px; padding: 12px; }
+.note .missing a { display: block; padding: 6px; text-align: center; }
+@media (max-width: 520px) { .note .gallery { display: block; } .note .gallery figure + figure { margin-top: 4px; } }

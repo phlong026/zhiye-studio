@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "知页 · X 笔记",
+  "version": "1.1.0",
+  "description": "在 X 帖子的浏览量旁下载 MP4，按原文顺序预览图文视频，单独导出 Markdown 或保存整篇离线 ZIP。",
+  "minimum_chrome_version": "111",
+  "permissions": ["downloads"],
+  "host_permissions": ["https://pbs.twimg.com/*", "https://video.twimg.com/*", "https://video-s.twimg.com/*", "https://cdn.syndication.twimg.com/*"],
+  "action": {
+    "default_title": "知页 · 保存 X 笔记",
+    "default_icon": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" }
+  },
+  "icons": { "16": "icon16.png", "32": "icon32.png", "48": "icon48.png", "128": "icon128.png" },
+  "background": { "service_worker": "worker.js", "type": "module" },
+  "content_scripts": [
+    {
+      "matches": ["https://x.com/*", "https://www.x.com/*", "https://mobile.x.com/*", "https://twitter.com/*", "https://www.twitter.com/*", "https://mobile.twitter.com/*"],
+      "js": ["media-index.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://x.com/*", "https://www.x.com/*", "https://mobile.x.com/*", "https://twitter.com/*", "https://www.twitter.com/*", "https://mobile.twitter.com/*"],
+      "js": ["shared.js", "capture.js", "inline.js"],
+      "css": ["inline.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://pbs.twimg.com; media-src https://video.twimg.com https://video-s.twimg.com; connect-src 'self' https://pbs.twimg.com https://video.twimg.com https://video-s.twimg.com https://cdn.syndication.twimg.com; object-src 'none'; base-uri 'none'; form-action 'none'"
+  }
+}

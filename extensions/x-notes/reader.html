@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>知页 · X 笔记</title>
+  <link rel="icon" href="icon32.png">
+  <link rel="stylesheet" href="note.css">
+  <link rel="stylesheet" href="reader.css">
+  <script type="module" src="reader.js"></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <img width="32" height="32" src="icon.svg" alt="">
+      <strong>知页</strong><span class="divider"></span><span>X 笔记</span>
+      <button id="refresh" title="重新读取打开本页的 X 标签">
+        <svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-2 7M20 4v6h-6"/></svg>重新读取
+      </button>
+    </div>
+  </header>
+  <main>
+    <section id="empty" role="status">
+      <img src="icon.svg" width="54" height="54" alt="">
+      <h1 id="emptyTitle">正在读取原帖</h1>
+      <p id="help">请稍候…</p>
+      <a id="openX" href="https://x.com/home" target="_blank" rel="noreferrer" hidden>打开 X ↗</a>
+    </section>
+    <div id="workspace" hidden>
+      <div id="reading">
+        <label id="switcher" hidden>选择帖子<select id="posts"></select></label>
+        <article id="preview" class="note"></article>
+      </div>
+      <aside>
+        <section class="tools">
+          <div class="section-head"><h2>保存笔记</h2><span id="kind"></span></div>
+          <div id="stats"></div>
+          <p id="warning" hidden></p>
+          <button class="primary" id="save">
+            <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+            保存整篇 ZIP
+          </button>
+          <button id="markdown" title="仅保存 Markdown 文档，图片和视频使用在线地址">
+            <svg viewBox="0 0 24 24"><path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10l-7-7ZM13 3v7h7M8 14h8M8 17h5"/></svg>
+            保存为 Markdown (.md)
+          </button>
+          <button id="copy"><svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v10a1 1 0 0 0 1 1h1"/></svg>复制图文</button>
+          <p class="hint">MD 文件使用在线媒体链接。离线阅读请解压 ZIP，打开 index.html。</p>
+          <div id="progress" hidden><progress aria-label="素材下载进度"></progress><button id="cancel">取消打包</button></div>
+          <div id="status" role="status" aria-live="polite"></div>
+        </section>
+        <section class="tools" id="videos" hidden>
+          <div class="section-head"><h2>单独下载视频</h2><span id="videoCount"></span></div>
+          <label class="embed"><input type="checkbox" id="embedTitle">补写空白的 MP4 标题</label>
+          <p class="hint">下方名称可修改。勾选后，单独下载时用文件名补写标题，保留已有标题。</p>
+          <div id="list"></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

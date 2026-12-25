@@ -1,0 +1,82 @@
+.zy-x-position:has(> [data-zy-x-download]) { position: relative !important; }
+button[data-zy-x-download] {
+  all: initial;
+  position: absolute !important;
+  top: 10px !important;
+  left: 10px !important;
+  z-index: 8 !important;
+  display: inline-flex !important;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 11px;
+  min-height: 30px;
+  box-sizing: border-box;
+  font: 600 13px/1.15 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  border: 1px solid rgb(255 255 255 / .3);
+  border-radius: 99px;
+  color: #fff;
+  background: rgb(14 28 31 / .8);
+  backdrop-filter: blur(9px);
+  box-shadow: 0 1px 5px #0002;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  pointer-events: auto !important;
+  transition: background-color .14s;
+}
+button[data-zy-x-download] svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+button[data-zy-x-download]:hover, button[data-zy-x-download][data-state="ok"] { background: #0c705a; }
+button[data-zy-x-download]:focus-visible { outline: 3px solid #69ddbd; outline-offset: 2px; }
+button[data-zy-x-download][data-state="error"] { background: #833f21; }
+button[data-zy-x-download]:disabled { cursor: default; }
+@media (max-width: 520px) {
+  button[data-zy-x-download] { top: 5px !important; left: 5px !important; padding: 5px 7px; font-size: 12px; }
+}
+
+/* Status detail: an inline action immediately following the view count. */
+[data-zy-x-slot] {
+  display: inline-flex;
+  gap: 10px;
+  flex: 0 0 auto;
+  margin-inline-start: 20px;
+  vertical-align: middle;
+  align-items: center;
+  color: inherit;
+  font: inherit;
+}
+[data-zy-x-slot] button[data-zy-x-download] {
+  position: static !important;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-height: 20px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: inherit;
+  box-shadow: none;
+  backdrop-filter: none;
+  gap: 4px;
+  border-radius: 4px;
+}
+[data-zy-x-slot] button[data-zy-x-download] svg { width: 17px; height: 17px; stroke-width: 1.9; }
+[data-zy-x-slot] button[data-zy-x-download]:hover { color: #1d9bf0; background: transparent; }
+[data-zy-x-slot] button[data-zy-x-download][data-state="ok"] { color: #00a66c; background: transparent; }
+[data-zy-x-slot] button[data-zy-x-download][data-state="error"] { color: #dc6342; background: transparent; }
+[data-zy-x-slot] button[data-zy-x-download] small { font: inherit; }
+[data-zy-x-slot]:has(small) button[data-zy-x-download]:not(:first-child):not([data-state]) span { display: none; }
+@media (max-width: 520px) {
+  [data-zy-x-slot] { margin-inline-start: 9px; gap: 5px; }
+  [data-zy-x-slot] button[data-zy-x-download]:not([data-state]) span { display: none; }
+}
+
+button[data-zy-x-download][data-zy-x-after] { position: static !important; margin: 4px 0 10px; }
