@@ -30,6 +30,12 @@
 
 每个来源请求限时 20 秒，大小上限 2 MB。采集失败保留旧素材，原因显示在订阅管理，可单源重试。重复请求共用进行中的采集。来源、授权失效时丢弃其在途结果。同一来源一批素材在一个事务中写入。订阅内容不承诺全文覆盖，选题与草稿保留当时引用标题和链接，重新创作会按 ID 读取最新素材。
 
+### 索引与恢复
+
+打开库时按需创建三个索引。`item_saved_date` 与 `item_unread_date` 分别覆盖收藏和未读，`record_list` 按类型和更新时间索引记录与草稿摘要。三项计数在同一条 SQL 中读取。素材发布时间、草稿更新时间相同仍按 `rowid DESC` 排序，队列保持原顺序。全文检索继续按原有字段拼接后的子串匹配。首次升级需要额外磁盘和建索引时间。
+
+回退先停服务、备份主库，切回原版后可保留索引，或在备份副本上依次执行 `DROP INDEX IF EXISTS item_saved_date`、`DROP INDEX IF EXISTS item_unread_date`、`DROP INDEX IF EXISTS record_list`，核对 `PRAGMA integrity_check`、计数和草稿内容后再替换。无需改写记录或删列。
+
 ### 任务状态与恢复
 
 - SQLite `records` 表以 `kind=job` 保存提交时的输入快照，任务列表不返回快照。相同类型和 `requestId` 在任务或成稿仍存在时复用原记录。任务从 `queued` 转为 `running`，取消后丢弃迟到的结果。

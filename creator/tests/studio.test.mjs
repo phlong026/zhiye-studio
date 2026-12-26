@@ -346,3 +346,55 @@ test('订阅改名立即影响既有资讯的展示和搜索，不改变手动�
   s.addSource({ ...feed, name: '每日编辑选读' });
   assert.equal(s.feed({ q: '每日编辑选读' }).total, 1);
 });
+
+test('同一发布时间的分页、标记和计数在重开后，与完整素材逐条过滤一致', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'studio-page-'));
+  const filename = join(root, 'studio.sqlite');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const rows = Array.from({ length: 93 }, (_, i) => ({ ...article, title:'稿件' + i, url:article.url + i }));
+  const db = createStudio({filename,defaults:false,collect:async()=>rows});
+  const {id} = db.addSource(feed);
+  await db.refresh(id);
+  const all = [0,30,60,90].flatMap(offset => db.feed({offset}).items);
+  assert.deepEqual(all.map(row=>row.title), rows.map(row=>row.title).reverse());
+  for (const [i,row] of all.entries()) {
+    row.saved = Number(i%2===0);
+    row.read = Number(i%3===0);
+    db.mark({id:row.id,saved:!!row.saved,read:!!row.read});
+  }
+  db.close();
+  const reopened = createStudio({filename,defaults:false});
+  t.after(()=>reopened.close());
+  for (const filter of ['saved','unread']) {
+    const selected = all.filter(row => filter==='saved'?row.saved:!row.read);
+    assert.equal(reopened.state().counts[filter],selected.length);
+    for(const offset of [0,30,60,90,120]){
+      const page = reopened.feed({filter,sourceId:id,offset});
+      assert.equal(page.total,selected.length);
+      assert.deepEqual(page.items,selected.slice(offset,offset+30));
+    }
+  }
+});
+
+test('草稿列表保留同毫秒插入顺序、正文可取和版本校验，标记变化立即可见',async t=>{
+  const s=open(t);
+  const original=Date.now;
+  const input={...sample,mode:'import',platform:'wechat',skillIds:[s.state().skills.find(x=>x.platforms.includes('wechat')).id]};
+  const expected=[];
+  try{
+    Date.now=()=>1800000000000;
+    for(const title of ['乙','甲','丙']){
+      const draft=await s.compose({...input,result:{title,body:title.repeat(2000)}});
+      expected.unshift(draft.id);
+    }
+    assert.deepEqual(s.state().drafts.map(d=>d.id),expected);
+    const chosen=s.draft(expected[1]);
+    const changed=s.editDraft({...chosen,title:'新标题'});
+    assert.throws(()=>s.editDraft(chosen),/已更新/);
+    const entry=s.state().drafts[1];
+    assert.equal(entry.title,changed.title);
+    assert.equal(entry.version,changed.version);
+    assert.equal('body' in entry,false);
+    assert.equal(s.draft(entry.id).body,chosen.body);
+  } finally {Date.now=original;}
+});

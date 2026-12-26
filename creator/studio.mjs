@@ -59,6 +59,8 @@ export function createStudio({
     CREATE UNIQUE INDEX IF NOT EXISTS item_url ON items(url) WHERE url != '';
     CREATE INDEX IF NOT EXISTS item_date ON items(publishedAt DESC);
     CREATE INDEX IF NOT EXISTS item_source ON items(sourceId);
+    CREATE INDEX IF NOT EXISTS item_saved_date ON items(publishedAt) WHERE saved=1;
+    CREATE INDEX IF NOT EXISTS item_unread_date ON items(publishedAt) WHERE read=0;
     CREATE TRIGGER IF NOT EXISTS sync_source_name AFTER UPDATE OF name ON sources
     WHEN NEW.name != OLD.name
     BEGIN
@@ -66,6 +68,12 @@ export function createStudio({
     END;
     CREATE TABLE IF NOT EXISTS records (
       kind TEXT NOT NULL, id TEXT PRIMARY KEY, content TEXT, updatedAt INTEGER, version INTEGER DEFAULT 1
+    );
+    -- One index serves the job lanes, small record lists and the draft projection.
+    -- Keep rowid as the explicit tie-breaker in queries, regardless of title.
+    CREATE INDEX IF NOT EXISTS record_list ON records(
+      kind,updatedAt,json_extract(content,'$.title'),json_extract(content,'$.platform'),
+      json_extract(content,'$.mode'),json_extract(content,'$.topicId'),id,version
     );
   `);
   const get = (sql, ...args) => db.prepare(sql).get(...args);
@@ -465,7 +473,9 @@ export function createStudio({
       topics: records('topic'),
       drafts,
       counts: get(
-        'SELECT count(*) total,count(*) FILTER (WHERE saved=1) saved,count(*) FILTER (WHERE read=0) unread FROM items'
+        `SELECT (SELECT count(*) FROM items) total,
+                (SELECT count(*) FROM items WHERE saved=1) saved,
+                (SELECT count(*) FROM items WHERE read=0) unread`
       ),
     };
   }
