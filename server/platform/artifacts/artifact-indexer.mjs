@@ -33,7 +33,7 @@ function walk(root, maxDepth = 5, depth = 0, names = known) {
 // Before removing an owner, record still-ambiguous historical files while
 // all batches and documents are available. Only visit this date's legacy
 // subdirectories, even if an ID directory or a different track now exists.
-export function retainLegacyArtifacts(store, workspaceRoot, date) {
+export function retainLegacyArtifacts(store, workspaceRoot, date, removed) {
   const names = new Map([...known, ['02-draft.md', '早报初稿'], ['03-FINAL.md', '早报终稿']]);
   for (const group of ['articles', 'topics', 'social-cards']) {
     const root = path.resolve(workspaceRoot, group);
@@ -41,6 +41,7 @@ export function retainLegacyArtifacts(store, workspaceRoot, date) {
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.replace(/-(?:orchestrated|[cs][0-9]+)$/i, '') !== date) continue;
       const dir = path.join(root, entry.name);
+      if (removed.has(dir)) continue;
       for (const file of walk(dir, 5, 0, names)) {
         if (store.getArtifactByPath(file)) continue;
         const docs = store.documentOwners(file);

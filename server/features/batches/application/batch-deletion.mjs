@@ -77,8 +77,9 @@ export function deleteBatchPermanently(workspaceRoot, store, batchId) {
   }
   const removedDirectories = [];
   const directories = batchWorkspaceDirs(workspaceRoot, store, batch);
-  if (batch.batch_type !== 'breaking' && store.sharesBatchDate(batch)) {
-    retainLegacyArtifacts(store, workspaceRoot, batch.batch_date);
+  if (batch.batch_type !== 'breaking') {
+    const removed = new Set(directories.filter(d => !d.skipped).map(d => path.resolve(d.dir)));
+    retainLegacyArtifacts(store, workspaceRoot, batch.batch_date, removed);
   }
   for (const entry of directories) {
     if (entry.skipped || !fs.existsSync(entry.dir)) continue;

@@ -48,7 +48,7 @@
 ### 旧目录与重建索引
 
 - [工作目录解析](../../server/platform/core/workspace-paths.mjs)优先使用批次 ID。存在旧日期目录时，文章、教程、早报、封面、排版、图文、研判和任务诊断均按[本机登记](../../server/platform/core/store.mjs)检查。其他批次占用时分开写入。突发批次始终使用独立 ID 目录，不占用旧日期名。多个可使用旧目录的批次同日时，只有归属唯一的文稿、含明确候选编号的登记或研判流程独立登记的事件卡与聚类证据可以复用旧目录。编辑器遇到同名但不能确认的历史稿返回 409，不把冲突当作空白新稿。
-- [通用扫描](../../server/platform/artifacts/artifact-indexer.mjs)检查全部批次，包括早报。按目录段匹配完整编号，单一日期且为旧名称时才按日期归属。多批次共用的旧日期不猜测所有者。已有登记在通用扫描和[文章扫描](../../server/platform/artifacts/article-artifact-indexer.mjs)中保持原归属。共享日期目录在[删除预览](../../server/features/batches/application/batch-deletion.mjs)中仍标记为跳过。删除共享日期的普通批次前，先为该日期旧目录下可索引的文件补存路径和文件元数据。只采用唯一的精确文稿记录，完全未登记或归属不明的旧稿保留空归属。此步骤不依赖当前启用的目录或创作类型。原批次删除后脱钩的登记保持空归属，不允许重扫、后续生成或清理操作自动接管旧文件。
+- [通用扫描](../../server/platform/artifacts/artifact-indexer.mjs)检查全部批次，包括早报。按目录段匹配完整编号，单一日期且为旧名称时才按日期归属。多批次共用的旧日期不猜测所有者。已有登记在通用扫描和[文章扫描](../../server/platform/artifacts/article-artifact-indexer.mjs)中保持原归属。共享日期目录在[删除预览](../../server/features/batches/application/batch-deletion.mjs)中仍标记为跳过。删除非突发批次前，先为该日期所有仍将保留的旧目录下可索引的文件补存路径和文件元数据，包含仅有突发批次共存和新旧目录并存的情况。只采用唯一的精确文稿记录，完全未登记或归属不明的旧稿保留空归属。此步骤不依赖当前启用的目录或创作类型。原批次删除后脱钩的登记保持空归属，不允许重扫、后续生成或清理操作自动接管旧文件。
 - 不批量迁移文件。遇到冲突先备份、比对数据库文稿、候选和旧目录，确认所属批次再恢复对应记录。复测使用 `test/article-legacy-workspace.test.mjs` 和 `test/history-current.test.mjs`。
 
 ## 入口间差异

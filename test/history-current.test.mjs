@@ -533,3 +533,22 @@ test('删除后重扫不能收编旧稿，文稿登记=' + tracked + '，已有 
   assert.equal((await request(other.id, next.id, 'PUT')).status, 409);
   assert.equal(readFileSync(file, 'utf8'), '未登记的原稿');
 });
+
+for (const withBreaking of [true, false])
+test('删除保留的未登记旧稿不转给后来创建的同日批次，存在突发批次=' + withBreaking, t => {
+  const { root, store, batch, first } = draftFixture(t);
+  if (withBreaking) store.createBatch({ date: batch.batch_date, batchType: 'breaking', title: '同日突发' });
+  const suffix = '-' + first.candidate_id.toLowerCase();
+  const dir = join(root, 'articles', batch.batch_date + suffix);
+  mkdirSync(dir, { recursive: true });
+  if (!withBreaking) mkdirSync(join(root, 'articles', batch.id + suffix), { recursive: true });
+  const file = join(dir, '04-draft.md');
+  writeFileSync(file, '保留旧稿');
+  store.updateBatch(batch.id, { lifecycle_status: 'archived' });
+  deleteBatchPermanently(root, store, batch.id);
+  const next = store.createBatch({ date: batch.batch_date, title: '后来新批次' });
+  indexArtifacts(store, [root]);
+  assert.equal(store.getArtifactByPath(file).batch_id, null);
+  assert.notEqual(candidateArticleDir(root, next, first, store), dir);
+  assert.equal(readFileSync(file, 'utf8'), '保留旧稿');
+});
