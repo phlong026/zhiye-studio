@@ -11,8 +11,9 @@ import { RadarModelUsage } from './radar-ai.mjs';
 import { RadarInferenceQueue } from './radar-queue.mjs';
 import { evaluateRadarEvents, eventEvidenceDigest, generateRadarTopics, RADAR_RECOMMEND_MIN_SCORE, recommendationFor } from './radar-insights.mjs';
 import { editorialCategoriesFor } from '../../research/domain/editorial-categories.mjs';
-import { collectDetails, initDetails, radarEnrichOptions, sourceKind } from './radar-detail.mjs';
-import { generateRadarEventCards, attachRadarCatalog, radarDimensionFacets, radarDimensionGroups, radarEventCategory, refreshRadarCatalog, RADAR_CATALOG_CARD_LIMIT, RADAR_CATALOG_PRIORITY_LIMIT, RADAR_CATALOG_TAG_LIMIT } from './radar-catalog.mjs';
+import { collectDetails, radarEnrichOptions, sourceKind } from './radar-detail.mjs';
+import { digest, extractionPrompt, inputOf } from './radar-facts.mjs';
+import { initCatalogCache, generateRadarEventCards, attachRadarCatalog, radarDimensionFacets, radarDimensionGroups, radarEventCategory, refreshRadarCatalog, RADAR_CATALOG_CARD_LIMIT, RADAR_CATALOG_PRIORITY_LIMIT, RADAR_CATALOG_TAG_LIMIT } from './radar-catalog.mjs';
 import { readRadarCanonicalMap, radarCatalogId } from './radar-lineage.mjs';
 import { attachRadarEvidence, enrichRadarEvidence, publicEvidenceSummary, radarEvidenceOptions, readRadarEvidenceSnapshot, selectRadarEvidenceTargets } from './radar-evidence.mjs';
 
@@ -105,7 +106,7 @@ export class Radar {
     this.store = store;
     this.batchBusy = batchBusy;
     this.db = store.db;
-    initDetails(this.db);
+    initCatalogCache(this.db);
     backfillRadarItemIdentities(this.db);
     this.config = options.config || {};
     this.detailFetcher = options.detailFetcher || fetchUrlContent;
@@ -384,13 +385,17 @@ export class Radar {
     });
   }
 
-  _heatHistory(now){
+  _heatHistory(now,rows,groups){
+    // Look up the last eligible point per possible event via (event_id, observed).
+    // Include singletons too: a group may have lost members outside the time window.
+    const ids=rows.map(row=>String(row.id));
+    for(const group of groups)ids.push(String(group.eventId??group.ids.join('-')));
     const bucket=Math.floor(now/heatBucket)*heatBucket;
-    const rows=this.db.prepare('SELECT event_id,score FROM radar_heat WHERE observed<? AND observed>=? ORDER BY event_id,observed DESC')
-      .all(bucket,now-7*day);
-    const history=new Map();
-    for(const row of rows)if(!history.has(row.event_id))history.set(row.event_id,row.score);
-    return history;
+    const points=this.db.prepare(`SELECT h.event_id,h.score FROM json_each(?) AS ids
+      JOIN radar_heat h ON h.rowid=(
+        SELECT rowid FROM radar_heat WHERE event_id=ids.value AND observed<? AND observed>=?
+        ORDER BY observed DESC LIMIT 1)`).all(JSON.stringify(ids),bucket,now-7*day);
+    return new Map(points.map(point=>[point.event_id,point.score]));
   }
 
   snapshotHeat(now=this.now()){
@@ -412,11 +417,12 @@ export class Radar {
   _allEvents(now,hours=168){
     const rows=this._recentRows(now,168);
     const result=currentJudgment(this.db);
-    const events=attachRadarEvidence(this.db,radarEvents(rows,now,false,result?.groups||[],this._heatHistory(now)));
+    const groups=result?.groups||[];
+    const events=attachRadarEvidence(this.db,radarEvents(rows,now,false,groups,this._heatHistory(now,rows,groups)));
     // Keep the same identity as follow/pick even if older members leave the hot window.
     const active=events.filter(e=>e.time>=now-hours*3600000);
     const ids=new Set(active.flatMap(e=>e.items.map(i=>i.id)));
-    return {rows:rows.filter(r=>ids.has(r.id)),result,events:active};
+    return {rows:rows.filter(r=>ids.has(r.id)),result,events:active,allEvents:events};
   }
 
   // 热点雷达中指定时间范围内的可用事件（按事件时间 = 最近一条素材的发布时间/发现时间）。
@@ -534,7 +540,7 @@ export class Radar {
     return null;
   }
 
-  _decorateEvents(events,{now}={}){
+  _decorateEvents(events,{now,allEvents=events}={}){
     if(!events.length)return events;
     const values=this._values(),topics=this._topics(),calibration=this._calibration();
     const follows=new Map(this.db.prepare('SELECT * FROM radar_follows').all().map(row=>[row.event_id,row]));
@@ -547,8 +553,11 @@ export class Radar {
     }
     const history=this._historyIndex();
     const articles=this._articlesByBatch();
+    const notes=this._creativeNotes(allEvents);
+    const feedback=new Map(this.db.prepare('SELECT event_id,verdict,reason,updated_at FROM radar_feedback').all()
+      .map(row=>[row.event_id,row]));
     return events.map(event=>{
-      const key=String(event.id),value=values.get(key)||null,feedbackRow=this.db.prepare('SELECT verdict,reason,updated_at FROM radar_feedback WHERE event_id=?').get(key);
+      const key=String(event.id),value=values.get(key)||null,feedbackRow=feedback.get(key);
       const followed=this._followForEvent(event,follows);
       let seen=new Set();
       if(followed)try{seen=new Set(JSON.parse(followed.seen_ids||'[]'))}catch{}
@@ -565,7 +574,7 @@ export class Radar {
         .sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));
       const valueStale=!!value&&value.eventDigest!==eventEvidenceDigest(event);
       const adjustment=value&&!valueStale?calibration.adjustment(value.category):0;
-      return {...event,creativeNote:this.creativeNotesForEvent(event).map(row=>row.content).join('\n'),value,valueStale,topics:topics.get(key)||[],feedback:feedbackRow?{verdict:feedbackRow.verdict,reason:feedbackRow.reason,updatedAt:feedbackRow.updated_at}:null,
+      return {...event,creativeNote:(notes.get(key)||[]).map(row=>row.content).join('\n'),value,valueStale,topics:topics.get(key)||[],feedback:feedbackRow?{verdict:feedbackRow.verdict,reason:feedbackRow.reason,updatedAt:feedbackRow.updated_at}:null,
         followed:!!followed,newItems:newItems.map(item=>({id:item.id,title:item.title,url:item.url})),
         newProgress:newItems.length>0,progressKind,progressCount:newItems.length,linkedBatches,authored:linkedBatches.length>0,
         recommendScore:value&&!valueStale?Math.max(0,Math.min(100,value.score+adjustment)):null,
@@ -576,8 +585,8 @@ export class Radar {
   list(mode,page=0,options={}){
     const at=this.now(),count=this.db.prepare('SELECT count(*) AS n FROM radar_items WHERE picked=1').get().n;
     if(GROUPED.has(mode)){
-      const {rows,result,events:rawEvents}=this._allEvents(at,mode==='hot'||mode==='rising'?72:168);
-      const attached=attachRadarCatalog(this.db,this._decorateEvents(rawEvents,{now:at}));
+      const {rows,result,events:rawEvents,allEvents}=this._allEvents(at,mode==='hot'||mode==='rising'?72:168);
+      const attached=attachRadarCatalog(this.db,this._decorateEvents(rawEvents,{now:at,allEvents}));
       let events=attached.events;
       const hasReadyCards=Boolean(this.db.prepare("SELECT 1 FROM radar_event_cards WHERE status='ready' LIMIT 1").get());
       const cardOnly=['recommend','hot','rising','events'].includes(mode)&&hasReadyCards;
@@ -690,13 +699,12 @@ export class Radar {
     const selection=this.curatedSelection(handoff);
     const pending=[...new Set(selection.events.filter(event=>!event.topic&&!event.eventId.startsWith('radar-item:')).map(event=>event.eventId))];
     const warnings=[];
-    if(models){
-      for(let index=0;index<pending.length;index+=3){
+    if(!models||!pending.length)return {selection,warnings};
+    for(let index=0;index<pending.length;index+=3){
         await Promise.all(pending.slice(index,index+3).map(async id=>{
           try{await this.topics(id,models);}
           catch(error){warnings.push({eventId:id,error:String(error.message||error)});}
         }));
-      }
     }
     return {selection:this.curatedSelection(handoff),warnings};
   }
@@ -855,27 +863,50 @@ export class Radar {
     return {ok:true,id:topicId,selected:!!selected};
   }
 
-  creativeNotesForEvent(event){
-    const ids=new Set((event.items||[]).map(item=>Number(item.id)));
-    return this.db.prepare('SELECT * FROM radar_creative_notes ORDER BY updated_at DESC').all().filter(row=>{
-      if(row.event_id===String(event.id))return true;
-      try{return JSON.parse(row.item_ids_json).some(id=>ids.has(Number(id)));}catch{return false;}
-    });
+  // A digest can support several events. Exact ownership wins; a historical
+  // note may follow regrouped items only if they identify one successor.
+  _creativeNotes(events){
+    const rows=this.db.prepare('SELECT * FROM radar_creative_notes ORDER BY updated_at DESC').all();
+    const notes=new Map();
+    if(!rows.length)return notes;
+    const live=new Set(events.map(event=>String(event.id)));
+    const owners=new Map();
+    for(const event of events){
+      for(const item of event.items){
+        const key=String(event.id),id=Number(item.id);
+        owners.set(id,owners.has(id)&&owners.get(id)!==key?null:key);
+      }
+    }
+    for(const row of rows){
+      let key=row.event_id;
+      if(!live.has(key)){
+        let ids;
+        try{ids=JSON.parse(row.item_ids_json);}catch{continue;}
+        if(!Array.isArray(ids))continue;
+        const matches=new Set(ids.map(Number).filter(id=>owners.has(id)).map(id=>owners.get(id)));
+        if(matches.size!==1||matches.has(null))continue;
+        [key]=matches;
+      }
+      if(!notes.has(key))notes.set(key,[]);
+      notes.get(key).push(row);
+    }
+    return notes;
   }
 
   saveCreativeNote(eventId,content){
     if(typeof content!=='string'||content.length>4000)throw new Error('创作批注须为不超过 4000 字的文本');
-    const event=this._allEvents(this.now()).events.find(item=>String(item.id)===String(eventId));
-    if(!event)throw new Error('事件不存在或已超出分析范围');
-    const previous=this.creativeNotesForEvent(event);
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try{
+      const {events}=this._allEvents(this.now());
+      const event=events.find(item=>String(item.id)===String(eventId));
+      if(!event)throw new Error('事件不存在或已超出分析范围');
+      const previous=this._creativeNotes(events).get(String(event.id))||[];
       for(const row of previous)this.db.prepare('DELETE FROM radar_creative_notes WHERE event_id=?').run(row.event_id);
       if(content.trim())this.db.prepare('INSERT INTO radar_creative_notes(event_id,item_ids_json,content,updated_at) VALUES(?,?,?,?)')
         .run(String(event.id),JSON.stringify(event.items.map(item=>item.id)),content.trim(),this.now());
       this.db.exec('COMMIT');
     }catch(error){this.db.exec('ROLLBACK');throw error;}
-    return {ok:true,eventId:String(event.id),content:content.trim()};
+    return {ok:true,eventId:String(eventId),content:content.trim()};
   }
 
   feedback(eventId,verdict,reason=''){
@@ -937,6 +968,7 @@ export class Radar {
     const {events}=this._allEvents(now,168);
     const topicsMap=this._topics(), values=this._values();
     const eventById=new Map(events.map(event=>[String(event.id),event]));
+    const notes=this._creativeNotes(events);
     const rowById=new Map();
     for(const event of events)for(const row of event.items||[])rowById.set(Number(row.id),row);
     const missingItemIds=itemIds.filter(id=>!rowById.has(id));
@@ -965,7 +997,7 @@ export class Radar {
           publishedAt:new Date(Number(row.published??row.first_seen??now)).toISOString(),
           summary:String(row.summary||'').trim(),curatedSelection:true,
           radarEventId:String(eventId),radarEventTitle:eventTitle,
-          radarCreativeNote:this.creativeNotesForEvent({id:eventId,items:[{id}]}).map(row=>row.content).join('\n'),
+          radarCreativeNote:(notes.get(String(eventId))||[]).map(row=>row.content).join('\n'),
           radarEventDisplayTitle:eventById.get(String(eventId))?.eventCard?.conclusion||eventTitle,
           radarTopic:topic?{title:topic.title,thesis:topic.thesis,angle:topic.angle,readerBenefit:topic.readerBenefit||'',format:topic.format||''}:null,
           radarOrigins:(row.origins||[]).map(origin=>({source:origin.source,label:origin.label,role:origin.role})),
@@ -991,6 +1023,7 @@ export class Radar {
       linkEventIds.add(eventId);
     }
     for(const itemId of itemIds){
+      if(itemMap.has(itemId))continue;
       const row=rowById.get(itemId);if(!row)continue;
       const event=events.find(candidate=>(candidate.items||[]).some(item=>Number(item.id)===itemId))||null;
       const eventId=event?String(event.id):`radar-item:${itemId}`;
@@ -1006,7 +1039,7 @@ export class Radar {
     const canonicalByEvent=readRadarCanonicalMap(this.db);
     const readTag=this.db.prepare('SELECT status,tags_json FROM radar_event_tags WHERE event_id=?');
     const readCard=this.db.prepare('SELECT status,card_json,updated_at,generated_at FROM radar_event_cards WHERE event_id=?');
-    const readFacts=this.db.prepare('SELECT facts FROM radar_facts WHERE item_id=?');
+    const readFacts=this.db.prepare('SELECT facts,fingerprint FROM radar_facts WHERE item_id=?');
     for(const block of blocks.values()){
       if(!block.itemIds.length)continue;
       const canonical=radarCatalogId(canonicalByEvent,block.eventId);
@@ -1015,10 +1048,7 @@ export class Radar {
       const evidence=snapshot?publicEvidenceSummary(snapshot):null;
       const repositoryMeta=snapshot?.repositoryMeta||null;
       const snapshotAt=Date.parse(snapshot?.generatedAt||'');
-      let radarFacts=null;
-      for(const id of block.itemIds){
-        try{const rows=JSON.parse(readFacts.get(id)?.facts||'[]');if(Array.isArray(rows)&&rows[0]?.length>=5){radarFacts=rows[0];break;}}catch{}
-      }
+      const evidenceByItem=eventById.get(block.eventId)?.decision?.evidence;
       for(const id of block.itemIds){
         const item=itemMap.get(id);if(!item)continue;
         item.radarEventCanonicalId=canonical;
@@ -1030,7 +1060,14 @@ export class Radar {
           if(Number.isFinite(snapshotAt)&&Number(cardRow.updated_at||cardRow.generated_at||0)>=snapshotAt)
             item.radarCardEvidenceFingerprint=snapshot.fingerprint;
         }
-        if(radarFacts)item.radarFacts=radarFacts;
+        const cached=readFacts.get(id);
+        if(!cached||cached.fingerprint!==digest([extractionPrompt,inputOf(rowById.get(id))]))continue;
+        let facts;
+        try{facts=JSON.parse(cached.facts);}catch{continue;}
+        if(!Array.isArray(facts))continue;
+        const quote=evidenceByItem?.[id];
+        const matching=quote?facts.filter(parts=>parts?.[5]===quote):facts;
+        if(matching.length===1&&Array.isArray(matching[0])&&matching[0].length>=5)item.radarFacts=matching[0];
       }
     }
     const eventSummaries=[...blocks.values()].filter(block=>block.itemIds.length);
@@ -1061,7 +1098,12 @@ export class Radar {
     if(Array.isArray(value))for(const id of value)eventIds.add(String(id));
     else{
       if(Array.isArray(value.eventIds))for(const id of value.eventIds)eventIds.add(String(id));
-      if(Array.isArray(value.itemIds))for(const id of value.itemIds)if(this.db.prepare('SELECT 1 FROM radar_items WHERE id=?').get(Number(id)))eventIds.add(this._eventIdForItem(id,events));
+      if(Array.isArray(value.itemIds)){
+        // An explicitly selected event owns its members, including shared digests.
+        const covered=new Set(events.filter(e=>eventIds.has(String(e.id))).flatMap(e=>e.items.map(i=>Number(i.id))));
+        const exists=this.db.prepare('SELECT 1 FROM radar_items WHERE id=?');
+        for(const id of value.itemIds)if(!covered.has(Number(id))&&exists.get(Number(id)))eventIds.add(this._eventIdForItem(id,events));
+      }
     }
     const insert=this.db.prepare('INSERT OR IGNORE INTO radar_event_links(event_id,batch_id,created_at) VALUES(?,?,?)');
     let linked=0;

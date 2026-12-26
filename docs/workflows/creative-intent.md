@@ -14,7 +14,7 @@
 
 ## 阶段与数据流
 
-1. 批注保存在本机，按事件及素材锚点匹配。创建或追加记录时随素材保存批注快照。修改雷达批注不会改写已有素材快照。记录级用户思路存 `user_creative_intent`，系统导入说明存 `selection_context`；批注只走事件级 `event_comments`，不重复进入整体意图。升级前合并保存的雷达备注按“选题 / 命题 / 角度 / 雷达事件”导入标记兼容拆分：标记前作为用户自述思路，标记后归入导入说明；没有导入标记的旧雷达备注整体按用户思路兼容读取。用户自述只代表意图，不是事实。模型返回的批注引用按实际 `event_comments` 与候选事件范围校验，无效引用写入 `rejected_intent_comment_ids`。
+1. 批注保存在本机，精确事件编号优先。历史批注只在所含素材能唯一指向一个现存事件时继承，分拆或共享素材存在歧义时保留原记录。保存或清空仅更新当前事件及可唯一继承的批注。创建或追加记录时随素材保存批注快照。修改雷达批注不会改写已有素材快照。记录级用户思路存 `user_creative_intent`，系统导入说明存 `selection_context`；批注只走事件级 `event_comments`，不重复进入整体意图。升级前合并保存的雷达备注按“选题 / 命题 / 角度 / 雷达事件”导入标记兼容拆分：标记前作为用户自述思路，标记后归入导入说明；没有导入标记的旧雷达备注整体按用户思路兼容读取。用户自述只代表意图，不是事实。模型返回的批注引用按实际 `event_comments` 与候选事件范围校验，无效引用写入 `rejected_intent_comment_ids`。
 2. 单事件研究与关系研究完成后，执行 `discussion-research.mainline`，提炼单事件及多事件主线。多事件须由已有关系连接，主线记录事实依据和待核边界。角度可覆盖所引用主线事件范围内的全部或部分事件，不能跨到无关事件。
 3. `discussion-research.topic_generation` 使用主线、账号定位、`user_creative_intent`、`event_comments`、近期文章和图文标题及反馈推演角度；`selection_context` 仅作为导入背景。本阶段只产出角度，不决定表达形式，也不输出 creative-v1 分项。用户意图和历史表现只供推演，事实须由来源支持。
 4. `discussion-research.expression_decision` 独立读取已绑定的角度、主线和事件可用仓库，为每个 `candidate_id` 返回恰好一条表达形式决策；结果写入 `creative-expression-decisions.json`。程序覆盖角度阶段可能残留的形式字段；缺失或无效决策记入 `expression_decision_audit`，不能让旧字段直接决定形式。`event_cards` 必须给出 `reader_value / evidence / account_fit / visual_clarity`，`tool_cards` 必须给出 `reader_value / evidence / account_fit / practical_use / usability`，且各项为 0–100 数字；缺项或非法值分别记为 `missing_value_dimensions / invalid_value_dimensions`，不能记成 `decided`。发现这类图文分项问题时，第 4 阶段会把具体候选和缺失字段反馈给模型重试一次；仍不通过则研判失败并保留从阶段 3 快照重试的入口，不再静默淘汰该角度。
