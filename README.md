@@ -1,4 +1,4 @@
-> **本地分支 · [知页内容工作台](creator/README.md)**　macOS 双击 [启动知页.command](启动知页.command)，或使用 Node.js 24.2+ 执行 `npm run studio`。下文保留见字上游的说明，两套工作台使用独立的入口和数据库。
+> **知页 · [本机工作台](creator/README.md) · [X 笔记与飞书](extensions/x-notes/README.md) · [需求、实现和实测](docs/zhiye-review.md)**　macOS 双击 [启动知页.command](启动知页.command)，或使用 Node.js 24.2+ 执行 `npm run studio`。下文保留见字上游的说明，两套工作台使用独立的入口和数据库。
 
 <p align="center">
 

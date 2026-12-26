@@ -1,5 +1,7 @@
 # 见字文档中心
 
+知页项目另有[需求、实现和实测报告](zhiye-review.md)、[测量数据](zhiye-measurements.json)、[历史回归清单](history-regressions.md)和[待验证场景](history-disposition.md)。
+
 先按你要完成的事情选择入口；下面的使用指南面向普通用户，开发文档放在后面。
 
 | 我想…… | 阅读 |
@@ -11,7 +13,7 @@
 | 了解数据会发往哪些第三方服务 | [数据流说明](./data-flow.md) |
 | 开发插件或接入新能力 | [插件开发指南](./plugin-development.md) |
 
-当前代码版本：`0.8.0`。现行文档以代码、测试和 `CHANGELOG.md` 的 `[Unreleased]` 记录为准。
+当前开发版本为 `2.0.4`。现行文档以代码、测试和 `CHANGELOG.md` 的 `[Unreleased]` 记录为准。
 
 本目录只保留**项目使用**与**开发接入**相关的现行文档，随代码改动同步更新（CI 有校验的优先相信测试）：
 
