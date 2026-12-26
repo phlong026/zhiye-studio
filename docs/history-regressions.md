@@ -2,7 +2,9 @@
 
 > 类别为回归审计。状态为已核对本次基线，证据缺口持续补充。
 
-基线固定在 `0a9b3b63c39e8fd890db0372f5133411e254b5a5`。581 条非合并提交中列入 262 条候选。按提交计，125 条有直接行为用例，24 条仅核对静态契约，30 条只有间接线索，83 条未确认现行用例。共关联 292 个不同的测试名。知页的 13 条专题提交包含在总数内，均有行为用例，涉及 73 个不同测试。
+基线固定在 `0a9b3b63c39e8fd890db0372f5133411e254b5a5`。581 条非合并提交中列入 262 条候选。按提交计，129 条有直接行为用例，24 条仅核对静态契约，28 条只有间接线索，81 条未确认现行用例。共关联 297 个不同的测试名。知页的 13 条专题提交包含在总数内，均有行为用例，涉及 73 个不同测试。
+
+详见[未覆盖场景与逐项处置](history-disposition.md)。
 
 ## 如何核对
 
@@ -190,13 +192,13 @@ node scripts/quality/history-regressions.mjs --tap unit.log --tap e2e.log --tap 
 | 3bf5a527 | fix: include writer sub-skill in review stage prompt | 未确认 | — | 已由 75155fbc 撤销 |
 | 182803a5 | fix: repair source testing and calendar display | 行为 | `test/subscriptions.test.mjs` · X 订阅测试同时兼容表单用户名和列表中的已保存路由 | 订阅路由兼容，日历省略样式仅有静态检查 |
 | 54ebe43c | fix: stabilize editorial and media workflows | 行为 | `test/article-image-generate.test.mjs` · concurrent article image generation uses isolated screenshot directories | 并发配图的目录隔离 |
-| 38039327 | fix(editor): 保存时 title 以正文 H1 为准并同步标题输入框 | 未确认 | — | 待验保存正文后标题输入框的同步 |
+| 38039327 | fix(editor): 保存时 title 以正文 H1 为准并同步标题输入框 | 行为 | `test/editor-document-identity.test.mjs` · 异步保存取首个正文 H1 回填标题框，缺少 H1 时保留输入标题 | 实际触发异步保存，核对首个正文 H1、无 H1 回退、标题框与提交内容 |
 | d5b7a9ac | fix(pipeline): 文档 title 字段统一以正文 H1 为准 | 间接 | `test/article-pipeline.test.mjs` · 最终标题锁定只替换唯一 H1，不改正文结构 | 检查正文替换，不验证文档元数据 |
 | d64cbba3 | fix(cover): 封面标题取正文 H1 而非文档 title 字段 | 未确认 | — | 旧封面渲染链路和测试已更换 |
 | 2e22c905 | fix(cover): 封面标题保真校验——断行拼接必须与文章原题一致 | 行为 | `test/cover-title-lines.test.mjs` · 标题断行把标点处的断点限制在每行字数上限内<br>`test/history-images.test.mjs` · 封面规格和可见标题都允许换行，拒绝删字或把原题中的数字改掉 | 同时核对规格校验与生成 HTML 的可见标题，未截图 |
 | a81daf97 | docs: 审查报告 73 项全部处理完毕，补第九轮修复记录 | 未确认 | — | 审查记录更新，需按原报告逐项确认 |
 | 05f8bc22 | fix(frontend): 审查收尾——KV 删除提示、skills 焦点恢复、iframe sandbox 收紧、表单校验 | 未确认 | — | 待补 KV 删除提示、焦点与沙箱交互 |
-| 1beec3de | fix(editor): 标题同步不再覆盖差异化 H1，字数目标默认统一 1500 | 间接 | `test/article-pipeline.test.mjs` · 最终标题锁定只替换唯一 H1，不改正文结构 | 仅替换 H1，未验差异化标题和字数目标 |
+| 1beec3de | fix(editor): 标题同步不再覆盖差异化 H1，字数目标默认统一 1500 | 行为 | `test/editor-document-identity.test.mjs` · 标题输入只联动未独立修改的 H1，保存期间的后续改动保留并自动补存<br>`test/editor-document-identity.test.mjs` · 编辑草稿时字数分母与目标标签一致，默认 1500 字而非终稿上限<br>`test/article-pipeline.test.mjs` · 最终标题锁定只替换唯一 H1，不改正文结构 | 标题联动、手改 H1 保护、保存中再编辑自动补存，并核对草稿默认字数分母与目标标签 |
 | e65ccaf1 | docs: 审查报告状态总览更新（已修 62 项）与第八轮修复记录 | 未确认 | — | 审查记录更新，需按原报告逐项确认 |
 | 9cc46edf | fix(preview): 恢复「生成文章封面图」按钮启用门控 | 未确认 | — | 待验预览页生成封面按钮启用条件 |
 | ea29f590 | docs: 审查报告状态总览更新（已修 58 项）与第七轮修复记录 | 未确认 | — | 审查记录更新，需按原报告逐项确认 |
@@ -245,13 +247,13 @@ node scripts/quality/history-regressions.mjs --tap unit.log --tap e2e.log --tap 
 | afb077bb | fix: dashboard 切换批次后刷新概览数据 | 行为 | `test/history-workbench.test.mjs` · 创作中心切换早报和普通记录会刷新总览及选中项，全部记录和日历不显示切换菜单 | 视图真实加载，主路由通过桩核对跳转目标 |
 | 6190ac41 | fix: models.js 填充 model-provider 下拉框 + 修正 testModel ID | 未确认 | — | 旧模型选择器的 DOM 标识与选项待核 |
 | 2aecc7cc | fix: 补全 preview.js 渲染函数 | 未确认 | — | 旧预览渲染函数已变 |
-| 83f9b3ba | fix: 编辑器 TDZ 问题 — 变量名 document 与全局 API 冲突 | 未确认 | — | 未定位编辑器同名变量冲突的重现用例 |
+| 83f9b3ba | fix: 编辑器 TDZ 问题 — 变量名 document 与全局 API 冲突 | 行为 | `test/editor-document-identity.test.mjs` · 编辑器从候选切换事件进入旧稿和空稿，加载与保存都能访问页面元素 | 编辑器通过候选切换事件加载旧稿与空稿并提交修改，未覆盖编辑会的独立页面 |
 | fa07fc94 | fix: 恢复 loadCalendar 函数（文件重建时丢失） | 行为 | `test/history-workbench.test.mjs` · 月历在 UTC 已跨年时仍加载本地月份，网格和时间线均按批次日分组并支持跨年翻页 | 核对现行视图或路由，对应当时症状 |
 | 1a18e805 | fix: 移除健康条代码（多次重建文件后引号问题无法修复） | 未确认 | — | 历史健康条已改版 |
 | 195ff25c | fix: 订阅表单 reset 增加 null 检查 | 未确认 | — | 待补表单不存在时重置订阅的测试 |
 | 73976ebf | fix: providerOptions 移到 app-core.js 避免未定义 | 间接 | `test/history-current.test.mjs` · 模型选择器区分同名模型的供应商，保留选中项并过滤停用项 | 现行模型选择器可直接调用，未复现旧首屏模块初始化顺序 |
 | 70c686be | fix: 产物柜点击仍走 /api/artifacts/ | 未确认 | — | 待补点击产物柜时的请求路径断言 |
-| 0449eab1 | fix: 文章编辑器草稿/终稿历史数据兼容 | 间接 | `test/history-current.test.mjs` · 历史草稿按当前候选回退，日期中的数字与另一候选的较新产物不能串稿 | 现行路由已测历史草稿回退，旧候选锁定标记与终稿标题兼容待验 |
+| 0449eab1 | fix: 文章编辑器草稿/终稿历史数据兼容 | 行为 | `test/editor-document-identity.test.mjs` · 旧锁定状态、简报标记和已有文档均可进入编辑，草稿终稿分开且未锁定空候选禁写<br>`test/history-current.test.mjs` · 历史草稿按当前候选回退，日期中的数字与另一候选的较新产物不能串稿 | 检查旧锁定标记、已存文稿、未锁定禁写以及草稿和终稿标题与状态，不涉及完整成稿链 |
 | 95c29bdb | fix: 恢复丢失的 /api/candidates/:id/similar 接口 | 行为 | `test/history-current.test.mjs` · 候选相似文章与相似图文接口分别读取指定的数字候选编号 | 验证文章与图文相似接口的路由和参数，不涉及相似度算法 |
 | 7c53c487 | fix: 文章编辑器草稿加载问题 | 行为 | `test/history-current.test.mjs` · 历史草稿按当前候选回退，日期中的数字与另一候选的较新产物不能串稿<br>`test/history-current.test.mjs` · 旧版本留下的跨批次草稿关联不能被读取为当前候选正文<br>`test/history-current.test.mjs` · 同日其他批次的候选不能写入当前批次的草稿<br>`test/history-current.test.mjs` · 正确归属下确无文稿与候选不符可区分，普通保存登记候选编号<br>`test/history-current.test.mjs` · 正确路径已登记给另一候选时，不回退读取也不覆盖冲突的初稿<br>`test/editor-document-identity.test.mjs` · 切换文章时禁止保存旧正文，普通 404 保留原文，点击重试只重新加载<br>`test/editor-document-identity.test.mjs` · 仅已核实无正文的 404 开启新稿，自动保存到正确候选<br>`test/editor-document-identity.test.mjs` · 切换终稿失败后禁写，迟到的旧加载错误不覆盖新的成功结果<br>`test/editor-document-identity.test.mjs` · 旧保存回执不能打断新文稿加载或把新稿标记为已保存<br>`test/editor-document-identity.test.mjs` · 自动保存到期前跨批次切换，即使候选编号相同也不写入<br>`test/editor-document-identity.test.mjs` · 迟到的候选列表和正文都不能覆盖后来打开的文稿<br>`test/editor-document-identity.test.mjs` · 接口成功但文稿归属不匹配时仍保留原文并锁定保存 | 批次、候选、稿型、临时稿和迟到请求。视图用模拟 DOM 和 HTTP 响应验证 |
 | af413af2 | fix: 日历点击打开文档而非产物 | 行为 | `test/history-workbench.test.mjs` · 点击月历文章打开文档正文，图文则打开产物预览并保留原件链接 | 核对现行视图或路由，对应当时症状 |

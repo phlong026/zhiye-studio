@@ -38,7 +38,15 @@ async function desk(t) {
   globalThis.window = new EventTarget();
   globalThis.document = {
     getElementById: node, querySelectorAll: () => [],
-    querySelector: s => s.includes('doc-kind') ? radio : node(s),
+    querySelector(s) {
+      if (!s.includes('doc-kind')) return node(s);
+      if (!s.includes('[value=')) return radio;
+      const kind = s.includes('[value="final"]') ? 'final' : 'draft';
+      return {
+        get checked() { return radio.value === kind; },
+        set checked(value) { if (value) radio.value = kind; },
+      };
+    },
   };
   Object.assign(state, { activeBatchId: 'a', batches: [{ id: 'a' }], articleTopicBatchId: 'a', articleTopicId: 1 });
   const candidates = [1, 2].map(id => ({ id, status: 'locked', hotspot_title: '文章' + id }));
@@ -47,6 +55,9 @@ async function desk(t) {
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const { pathname, searchParams } = new URL(url, 'http://localhost');
     if (pathname.endsWith('/candidates')) return Response.json(candidates);
+    if (pathname.endsWith('/delivery-check')) {
+      return Response.json({ images: { total: 0, missing: [] }, layout: 'missing', cover: 'missing' });
+    }
     if (pathname.endsWith('/documents')) {
       if (options.method === 'PUT') {
         const body = JSON.parse(options.body);
@@ -69,7 +80,12 @@ async function desk(t) {
   const click = id => node(id).dispatchEvent(new Event('click'));
   const type = value => { editor.value = value; editor.dispatchEvent(new Event('input')); };
   assert.equal(editor.value, article(1).content);
-  return { node, load, editor, api, puts, click, type };
+  const typeTitle = value => {
+    const title = node('article-title');
+    title.value = value;
+    title.dispatchEvent(new Event('input'));
+  };
+  return { node, load, editor, api, puts, click, type, typeTitle, candidates };
 }
 
 test('切换文章时禁止保存旧正文，普通 404 保留原文，点击重试只重新加载', async t => {
@@ -199,4 +215,163 @@ test('写入回执缺失或错配身份时不报成功，保留修改并允许�
   assert.match(node('document-save-state').className, /saved/);
   assert.equal(puts.length, 7);
   assert.ok(puts.every(p => p.candidateId === 1 && p.content === editor.value));
+});
+
+test('异步保存取首个正文 H1 回填标题框，缺少 H1 时保留输入标题', async t => {
+  const { node, api, type, typeTitle, click, puts, editor } = await desk(t);
+  const title = node('article-title');
+  const content = '前言\n\n#  正文标题  \n\n## 小节\n\n# 后面的标题';
+  type(content);
+  typeTitle('旧工作标题');
+  const pending = deferred();
+  const save = api.save;
+  api.save = () => pending.promise;
+  click('save-document');
+  await setImmediate();
+  assert.equal(title.value, '正文标题');
+  assert.equal(editor.value, content);
+  assert.match(node('document-save-state').className, /saving/);
+  assert.deepEqual(puts, [{
+    pathname: '/api/batches/a/documents', candidateId: 1, kind: 'draft',
+    title: '正文标题', content, status: 'draft', reviewState: 'unverified',
+  }]);
+  pending.resolve(save(puts[0]));
+  await setImmediate();
+  assert.match(node('document-save-state').className, /saved/);
+  assert.equal(title.value, '正文标题');
+
+  api.save = save;
+  type('## 只有二级标题\n\n保留正文');
+  typeTitle('手填标题');
+  click('save-document');
+  await setImmediate();
+  assert.equal(puts.length, 2);
+  assert.equal(puts[1].title, '手填标题');
+  assert.equal(puts[1].content, editor.value);
+  assert.equal(title.value, '手填标题');
+  assert.match(node('document-save-state').className, /saved/);
+});
+
+test('标题输入只联动未独立修改的 H1，保存期间的后续改动保留并自动补存', async t => {
+  const { editor, api, node, load, type, typeTitle, click, puts } = await desk(t);
+  api.load = missing;
+  await load(2);
+  typeTitle('联动标题');
+  assert.equal(editor.value, '# 联动标题\n\n');
+  type('# 作者新标题\n\n正文\n\n## 小节');
+  typeTitle('不该覆盖正文');
+  assert.equal(editor.value, '# 作者新标题\n\n正文\n\n## 小节');
+
+  const saving = deferred();
+  const save = api.save;
+  api.save = () => saving.promise;
+  click('save-document');
+  await setImmediate();
+  assert.equal(node('article-title').value, '作者新标题');
+  typeTitle('保存中的改动');
+  assert.equal(editor.value, '# 保存中的改动\n\n正文\n\n## 小节');
+  saving.resolve(save(puts[0]));
+  await setImmediate();
+  assert.match(node('document-save-state').className, /dirty/);
+  assert.equal(node('article-title').value, '保存中的改动');
+  api.save = save;
+  t.mock.timers.tick(AUTOSAVE_DELAY_MS);
+  await setImmediate();
+  assert.deepEqual(puts.map(p => [p.candidateId, p.title, p.content]), [
+    [2, '作者新标题', '# 作者新标题\n\n正文\n\n## 小节'],
+    [2, '保存中的改动', '# 保存中的改动\n\n正文\n\n## 小节'],
+  ]);
+  assert.match(node('document-save-state').textContent, /已自动保存/);
+});
+
+test('编辑器从候选切换事件进入旧稿和空稿，加载与保存都能访问页面元素', async t => {
+  const { node, editor, api, type, click, puts } = await desk(t);
+  const select = node('writing-candidate');
+  const title = node('article-title');
+  const requests = [];
+  api.load = (id, kind) => {
+    requests.push([id, kind]);
+    return id === 1 ? missing() : Response.json({ ...article(id, kind), title: '旧稿标题', content: '# 旧稿标题\n\n旧稿内容' });
+  };
+  select.value = '2';
+  select.dispatchEvent(new Event('change'));
+  await setImmediate();
+  assert.equal(state.articleTopicId, 2);
+  assert.equal(title.value, '旧稿标题');
+  assert.equal(editor.value, '# 旧稿标题\n\n旧稿内容');
+  type('# 旧稿标题\n\n更新内容');
+  click('save-document');
+  await setImmediate();
+  assert.match(node('document-save-state').className, /saved/);
+  select.value = '1';
+  select.dispatchEvent(new Event('change'));
+  await setImmediate();
+  assert.equal(state.articleTopicId, 1);
+  assert.equal(title.value, '文章1');
+  assert.equal(editor.value, '# 文章1\n\n');
+  assert.equal(editor.disabled, false);
+  assert.deepEqual(requests, [[2, 'draft'], [1, 'draft']]);
+  assert.deepEqual(puts.map(p => [p.candidateId, p.kind, p.content]), [[2, 'draft', '# 旧稿标题\n\n更新内容']]);
+});
+
+test('旧锁定状态、简报标记和已有文档均可进入编辑，草稿终稿分开且未锁定空候选禁写', async t => {
+  const { node, candidates, api, editor, click, puts } = await desk(t);
+  candidates.splice(0, candidates.length,
+    { id: 1, status: 'locked', brief_status: null, hotspot_title: '旧锁定' },
+    { id: 2, brief_status: 'LOCKED', hotspot_title: '已锁定简报' },
+    { id: 3, status: 'pending', hotspot_title: '已有文档' },
+    { id: 4, status: 'pending', hotspot_title: '尚无文档' });
+  const select = node('writing-candidate');
+  select.options = candidates.map(({ id }) => ({ value: String(id) }));
+  api.list = () => Response.json([article(3, 'draft'), article(3, 'final')]);
+  const reads = [];
+  api.load = (id, kind) => {
+    reads.push([id, kind]);
+    const title = '历史标题' + id + kind;
+    return Response.json({ ...article(id, kind), title, content: '# ' + title + '\n\n历史正文' });
+  };
+  for (const [id, kind] of [[1, 'draft'], [2, 'final'], [3, 'draft'], [3, 'final']]) {
+    await window.loadWritingDeskForCandidate(id, kind);
+    assert.equal(node('kind').value, kind);
+    assert.deepEqual(state.candidates.map(item => item.id), [1, 2, 3]);
+    assert.equal(select.value, String(id));
+    assert.equal(editor.disabled, false);
+    assert.equal(node('article-title').value, '历史标题' + id + kind);
+    assert.equal(editor.value, '# 历史标题' + id + kind + '\n\n历史正文');
+    click('save-document');
+    await setImmediate();
+    assert.match(node('document-save-state').className, /saved/);
+  }
+  await window.loadWritingDeskForCandidate(4, 'final');
+  assert.equal(select.value, '4');
+  assert.equal(editor.disabled, true);
+  assert.equal(editor.value, '');
+  assert.match(node('document-save-state').textContent, /等待锁定简报/);
+  click('save-document');
+  await setImmediate();
+  assert.deepEqual(reads, [[1, 'draft'], [2, 'final'], [3, 'draft'], [3, 'final']]);
+  assert.deepEqual(puts.map(p => [p.candidateId, p.kind, p.title, p.status]), [
+    [1, 'draft', '历史标题1draft', 'draft'],
+    [2, 'final', '历史标题2final', 'needs_review'],
+    [3, 'draft', '历史标题3draft', 'draft'],
+    [3, 'final', '历史标题3final', 'needs_review'],
+  ]);
+});
+
+test('编辑草稿时字数分母与目标标签一致，默认 1500 字而非终稿上限', async t => {
+  const { node, type, puts } = await desk(t);
+  const previous = globalThis.requestAnimationFrame;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = previous;
+  });
+  globalThis.requestAnimationFrame = () => {};
+  document.getElementById = id => id === 'markdown-preview' ? node('preview') : node(id);
+  node('writing-stats').style = { setProperty() {} };
+  type('草稿正文');
+  t.mock.timers.tick(160);
+  const goal = (1500).toLocaleString('zh-CN');
+  assert.equal(node('char-count').textContent, '4 / ' + goal);
+  assert.equal(node('stat-goal-label').textContent, '目标 ' + goal + ' 字');
+  assert.deepEqual(puts, []);
 });
