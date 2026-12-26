@@ -735,6 +735,15 @@ function matchesSelection(target) {
     && target.kind === selectedDocKind();
 }
 
+function assertDocumentIdentity(doc, target) {
+  const daily = target.candidate === "daily";
+  if (typeof doc?.content !== "string" || doc.batch_id !== target.batchId
+    || doc.candidate_row_id !== (daily ? null : Number(target.candidate))
+    || doc.kind !== (daily ? `daily-${target.kind}` : target.kind)) {
+    throw new Error("文稿内容或归属不符合当前选择");
+  }
+}
+
 function canEditDocument(target = documentLoad) {
   return matchesSelection(target) && target.ready;
 }
@@ -917,12 +926,7 @@ async function loadSelectedDocument() {
   let docResult = null;
   try {
     docResult = await request(`/api/batches/${encodeURIComponent(target.batchId)}/documents?candidateId=${daily?"daily":candidateId}&kind=${daily?`daily-${kind}`:kind}`);
-    if (typeof docResult?.content !== "string"
-      || (docResult.batch_id != null && docResult.batch_id !== target.batchId)
-      || ("candidate_row_id" in docResult && docResult.candidate_row_id !== (daily ? null : candidateId))
-      || (docResult.kind != null && docResult.kind !== (daily ? `daily-${kind}` : kind))) {
-      throw new Error("文稿内容或归属不符合当前选择");
-    }
+    assertDocumentIdentity(docResult, target);
   } catch (error) {
     if (error.status !== 404 || error.code !== "DOCUMENT_NOT_FOUND") {
       return documentLoadFailed(target, error, loadSelectedDocument);
@@ -1096,6 +1100,8 @@ async function saveDocument({automatic=false}={}) {
       body: JSON.stringify({ candidateId:daily?null:candidateId, kind:daily?`daily-${kind}`:kind, title, content, status: kind === "final" ? "needs_review" : "draft", reviewState: "unverified" }),
     });
     if(sequence!==saveSequence || !canEditDocument(target))return;
+    assertDocumentIdentity(docResult, target);
+    if (!docResult.id || docResult.content !== content) throw new Error("保存回执未确认当前正文");
     deliveryReport=null;
     currentDocument=docResult;
     reviewIssueRequest+=1;

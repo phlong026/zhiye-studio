@@ -460,6 +460,7 @@ export async function handleMediaRoutes(context) {
     const kind = searchParams.get('kind');
     if (!id || !kind) return json(response, 200, store.listDocuments(batchId));
     const daily = id === 'daily';
+    if (daily !== kind.startsWith('daily-')) return json(response, 400, { error: '候选与文稿类型不匹配' });
     const candidate = daily ? null : store.getCandidate(Number(id));
     if (!daily && (!candidate || candidate.batch_id !== batchId))
       return json(response, 404, { error: '候选不存在或不属于该批次' });
@@ -474,7 +475,7 @@ export async function handleMediaRoutes(context) {
       if (conflictingArtifact(artifact, batchId, candidate.id))
         return json(response, 409, { error: '初稿路径属于另一份文稿，请核对历史记录' });
       if (artifact?.kind === '文章初稿' && fs.existsSync(file))
-        return json(response, 200, { title: artifact.name, content: fs.readFileSync(file, 'utf8') });
+        return json(response, 200, { batch_id: batchId, candidate_row_id: candidate.id, kind, title: artifact.name, content: fs.readFileSync(file, 'utf8') });
     }
     return json(response, 404, { code: 'DOCUMENT_NOT_FOUND', error: '文档不存在' });
   }
@@ -557,13 +558,15 @@ export async function handleMediaRoutes(context) {
     const batch = store.getBatch(batchId);
     if (!batch) return json(response, 404, { error: '批次不存在' });
     const input = await body(request);
-    const candidate = input.candidateId ? store.getCandidate(Number(input.candidateId)) : null;
-    if (input.candidateId && (!candidate || candidate.batch_id !== batchId)) return json(response, 404, { error: '候选不存在或不属于该批次' });
     if (!['draft','final','daily-draft','daily-final'].includes(input.kind)) return json(response, 400, { error: '未知文稿类型' });
-    const daily=input.kind.startsWith('daily-');
-    if(daily&&candidate)return json(response,400,{error:'批次早报不能关联单选题候选'});
+    const daily = input.kind.startsWith('daily-');
+    const id = input.candidateId;
+    if (daily ? id != null : !['string','number'].includes(typeof id) || !Number.isSafeInteger(Number(id)) || Number(id) < 1)
+      return json(response, 400, { error: '普通稿须指定候选，早报不能关联候选' });
+    const candidate = daily ? null : store.getCandidate(Number(id));
+    if (!daily && (!candidate || candidate.batch_id !== batchId)) return json(response, 404, { error: '候选不存在或不属于该批次' });
     const fileName = input.kind === 'final' ? '09-FINAL.md' : input.kind === 'draft' ? '04-draft.md' : input.kind === 'daily-final' ? '03-FINAL.md' : '02-draft.md';
-    const targetDir = candidate ? articleWorkdir(batch, candidate) : daily ? path.join(batchArticlesDir(config.workspaceRoot,batch),'daily') : batchArticlesDir(config.workspaceRoot, batch);
+    const targetDir = daily ? path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily') : articleWorkdir(batch, candidate);
     const filePath = path.join(targetDir, fileName);
     if (conflictingArtifact(store.getArtifactByPath(filePath), batchId, candidate?.id))
       return json(response, 409, { error: '文件路径属于另一份文稿，已停止保存' });

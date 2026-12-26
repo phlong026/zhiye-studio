@@ -91,6 +91,10 @@ test('编辑器保存终稿的 HTTP 路线不接受 finalized/passed，保存后
     request: { method: 'PUT' }, response: {}, pathname: `/api/batches/${encodeURIComponent(batch.id)}/documents`,
     store: {
       getBatch: () => batch, getCandidate: () => candidate,
+      getArtifactByPath: file => {
+        assert.equal(file, path.join(candidateArticleDir(root, batch, candidate), '09-FINAL.md'));
+        return null;
+      },
       saveDocument: (input) => { saved = { id: 11, ...input }; return saved; },
       upsertArtifact: () => {}, updateBatch: () => {},
       getDocument: () => saved,

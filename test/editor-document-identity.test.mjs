@@ -43,7 +43,7 @@ async function desk(t) {
   Object.assign(state, { activeBatchId: 'a', batches: [{ id: 'a' }], articleTopicBatchId: 'a', articleTopicId: 1 });
   const candidates = [1, 2].map(id => ({ id, status: 'locked', hotspot_title: '文章' + id }));
   const puts = [];
-  const api = { load: (id, kind) => Response.json(article(id, kind)), save: body => Response.json(body) };
+  const api = { load: (id, kind) => Response.json(article(id, kind)), save: body => Response.json({ ...article(body.candidateId, body.kind), ...body }) };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const { pathname, searchParams } = new URL(url, 'http://localhost');
     if (pathname.endsWith('/candidates')) return Response.json(candidates);
@@ -179,4 +179,24 @@ test('接口成功但文稿归属不匹配时仍保留原文并锁定保存', as
   assert.equal(editor.value, article(1).content);
   assert.equal(editor.disabled, true);
   assert.deepEqual(puts, []);
+});
+
+test('写入回执缺失或错配身份时不报成功，保留修改并允许原稿重试', async t => {
+  const { node, api, editor, type, click, puts } = await desk(t);
+  const save = api.save;
+  type('未确认的修改');
+  for (const wrong of [{ batch_id: 'b' }, { candidate_row_id: 2 }, { kind: 'final' }, { id: null }, { batch_id: undefined }, { content: "旧版本" }]) {
+    api.save = body => Response.json({ ...article(1), ...body, ...wrong });
+    click('save-document');
+    await setImmediate();
+    assert.match(node('document-save-state').className, /error/);
+    assert.doesNotMatch(node('toast').textContent, /已保存/);
+    assert.equal(editor.value, '未确认的修改');
+  }
+  api.save = save;
+  click('document-save-state');
+  await setImmediate();
+  assert.match(node('document-save-state').className, /saved/);
+  assert.equal(puts.length, 7);
+  assert.ok(puts.every(p => p.candidateId === 1 && p.content === editor.value));
 });

@@ -495,11 +495,11 @@ AI 起草（单步）{ provider, instructions, existingDraft }
 ## 文档（编辑器）
 
 ### GET /api/batches/:id/documents
-创作记录全部文档列表，指定候选和类型时按当前批次查单篇。候选不属本批返回 404。仅该文稿确实未生成时返回 404 和 `DOCUMENT_NOT_FOUND`。优先读取数据库正文。历史初稿只按该候选工作目录中已登记的 `04-draft.md` 精确回退，文件归属冲突返回 409。
+创作记录全部文档列表，指定候选和类型时按当前批次查单篇。早报使用 `candidateId=daily` 配合 `daily-draft` 或 `daily-final`，混用普通稿型返回 400。候选不属本批返回 404。仅该文稿确实未生成时返回 404 和 `DOCUMENT_NOT_FOUND`。优先读取数据库正文。历史初稿只按该候选工作目录中已登记的 `04-draft.md` 精确回退，文件归属冲突返回 409。
 → 文章编辑器（加载全部 / 加载草稿或终稿）
 
 ### PUT /api/batches/:id/documents
-保存文档 { candidateId, kind, title, content, status }。写文件前核对候选归属和既有产物归属，跨批次候选返回 404，文件归属冲突返回 409。
+保存文档 { candidateId, kind, title, content, status }。单篇初稿与终稿必须指定有效候选编号，早报须省略该字段或传 null，类型不匹配返回 400。成功时返回包含批次、候选、稿型、编号和已保存正文的文稿。写文件前核对候选归属和既有产物归属，跨批次候选返回 404，文件归属冲突返回 409。
 → 文章编辑器（保存按钮）
 
 ### GET /api/documents/:id/review-issues
