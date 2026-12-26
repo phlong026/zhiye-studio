@@ -13,11 +13,24 @@ import { compareExternalTypesetDesignToMeasurements, validateExternalTypesetDesi
 import { checkDelivery, deliveryInputs, recordDelivery } from '../../../features/articles/application/delivery-check.mjs';
 import { evaluateTypesetEligibility, normalizeDocumentSaveState } from '../../../features/articles/application/typeset-eligibility.mjs';
 
-// Older indexed drafts sometimes have no candidate ID. Never infer ownership
-// from digits in the path: multiple candidates can share the very same date.
-function conflictingArtifact(artifact, batchId, candidateId) {
-  return artifact && (artifact.batch_id !== batchId ||
-    (artifact.candidate_row_id != null && artifact.candidate_row_id !== candidateId));
+// A legacy date directory can belong to several batches. An unregistered
+// file there is not a blank draft. Only a matching document can reclaim it.
+const documentNames = { draft: '04-draft.md', final: '09-FINAL.md', 'daily-draft': '02-draft.md', 'daily-final': '03-FINAL.md' };
+function documentFile(context, batch, candidate, kind) {
+  const { path, fs, store, config, articleWorkdir, batchArticlesDir } = context;
+  const dir = candidate ? articleWorkdir(batch, candidate) : path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+  const fileName = documentNames[kind];
+  const filePath = path.join(dir, fileName);
+  const artifact = store.getArtifactByPath(filePath);
+  const candidateId = candidate?.id ?? null;
+  let conflict = artifact && (artifact.batch_id !== batch.id
+    || (artifact.candidate_row_id != null && artifact.candidate_row_id !== candidateId));
+  if (!artifact && fs.existsSync(filePath)) {
+    const legacy = candidate ? path.basename(dir) === batch.batch_date + '-' + candidate.candidate_id.toLowerCase()
+      : path.basename(path.dirname(dir)) === batch.batch_date;
+    if (legacy) conflict = store.getDocument(batch.id, candidateId, kind)?.file_path !== filePath;
+  }
+  return { fileName, filePath, artifact, conflict };
 }
 
 // capability-call: cap_diagram_mermaid_render, cap_diagram_echarts_render
@@ -464,18 +477,15 @@ export async function handleMediaRoutes(context) {
     const candidate = daily ? null : store.getCandidate(Number(id));
     if (!daily && (!candidate || candidate.batch_id !== batchId))
       return json(response, 404, { error: '候选不存在或不属于该批次' });
-    if (daily && !store.getBatch(batchId)) return json(response, 404, { error: '批次不存在' });
+    const batch = store.getBatch(batchId);
+    if (!batch) return json(response, 404, { error: '批次不存在' });
     const document = store.getDocument(batchId, candidate?.id ?? null, kind);
     if (document) return json(response, 200, document);
-    if (candidate && kind === 'draft') {
-      const batch = store.getBatch(batchId);
-      if (!batch) return json(response, 404, { error: '批次不存在' });
-      const file = path.join(articleWorkdir(batch, candidate), '04-draft.md');
-      const artifact = store.getArtifactByPath(file);
-      if (conflictingArtifact(artifact, batchId, candidate.id))
-        return json(response, 409, { error: '初稿路径属于另一份文稿，请核对历史记录' });
-      if (artifact?.kind === '文章初稿' && fs.existsSync(file))
-        return json(response, 200, { batch_id: batchId, candidate_row_id: candidate.id, kind, title: artifact.name, content: fs.readFileSync(file, 'utf8') });
+    if (Object.hasOwn(documentNames, kind)) {
+      const { filePath, artifact, conflict } = documentFile(context, batch, candidate, kind);
+      if (conflict) return json(response, 409, { error: '不能确认文件归属，请核对历史记录' });
+      if (kind === 'draft' && artifact?.kind === '文章初稿' && fs.existsSync(filePath))
+        return json(response, 200, { batch_id: batchId, candidate_row_id: candidate.id, kind, title: artifact.name, content: fs.readFileSync(filePath, 'utf8') });
     }
     return json(response, 404, { code: 'DOCUMENT_NOT_FOUND', error: '文档不存在' });
   }
@@ -558,18 +568,15 @@ export async function handleMediaRoutes(context) {
     const batch = store.getBatch(batchId);
     if (!batch) return json(response, 404, { error: '批次不存在' });
     const input = await body(request);
-    if (!['draft','final','daily-draft','daily-final'].includes(input.kind)) return json(response, 400, { error: '未知文稿类型' });
+    if (typeof input.kind !== 'string' || !Object.hasOwn(documentNames, input.kind)) return json(response, 400, { error: '未知文稿类型' });
     const daily = input.kind.startsWith('daily-');
     const id = input.candidateId;
     if (daily ? id != null : !['string','number'].includes(typeof id) || !Number.isSafeInteger(Number(id)) || Number(id) < 1)
       return json(response, 400, { error: '普通稿须指定候选，早报不能关联候选' });
     const candidate = daily ? null : store.getCandidate(Number(id));
     if (!daily && (!candidate || candidate.batch_id !== batchId)) return json(response, 404, { error: '候选不存在或不属于该批次' });
-    const fileName = input.kind === 'final' ? '09-FINAL.md' : input.kind === 'draft' ? '04-draft.md' : input.kind === 'daily-final' ? '03-FINAL.md' : '02-draft.md';
-    const targetDir = daily ? path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily') : articleWorkdir(batch, candidate);
-    const filePath = path.join(targetDir, fileName);
-    if (conflictingArtifact(store.getArtifactByPath(filePath), batchId, candidate?.id))
-      return json(response, 409, { error: '文件路径属于另一份文稿，已停止保存' });
+    const { fileName, filePath, conflict } = documentFile(context, batch, candidate, input.kind);
+    if (conflict) return json(response, 409, { error: '不能确认文件归属，已停止保存' });
     const file = writeUtf8(filePath, String(input.content ?? ''));
     // 普通保存永远不能让终稿获得发布就绪资格；只有重新审核/人工确认可以授予。
     const saveState = normalizeDocumentSaveState(input.kind);

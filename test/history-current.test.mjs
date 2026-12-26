@@ -272,7 +272,7 @@ function draftFixture(t) {
     });
     return result;
   }
-  return { store, batch, first, second, saveArtifact, request, writes };
+  return { root, store, batch, first, second, saveArtifact, request, writes };
 }
 
 test('历史草稿按当前候选回退，日期中的数字与另一候选的较新产物不能串稿', async (t) => {
@@ -356,4 +356,39 @@ test('早报保存和读取均绑定批次，无普通候选', async t => {
     assert.equal(read.data.id, saved.data.id);
     assert.equal(path.basename(path.dirname(writes.at(-1))), 'daily');
   }
+});
+
+test('同日两批次候选号相同，未登记的日期目录旧稿不能被打开为空稿或被覆盖', async t => {
+  const { root, store, batch, first, request, writes } = draftFixture(t);
+  const other = store.createBatch({ date: batch.batch_date, title: '第二批' });
+  store.addHotspots(other.id, 'manual', [{ title: '另一选题' }]);
+  const [next] = store.addCandidates(other.id, store.getBatch(other.id).hotspots.map(h => h.id));
+  assert.equal(first.candidate_id, next.candidate_id);
+  const dir = join(root, 'articles', batch.batch_date + '-' + first.candidate_id.toLowerCase());
+  mkdirSync(dir, { recursive: true });
+  assert.equal(candidateArticleDir(root, other, next), dir);
+  const file = join(dir, '04-draft.md');
+  writeFileSync(file, '第一批未登记正文');
+  assert.equal((await request(other.id, next.id, 'PUT')).status, 409);
+  assert.equal((await request(other.id, next.id)).status, 409);
+  assert.equal(readFileSync(file, 'utf8'), '第一批未登记正文');
+  assert.equal(store.getDocument(other.id, next.id, 'draft'), null);
+  assert.deepEqual(writes, []);
+  store.saveDocument({ batchId: batch.id, candidateId: first.id, kind: 'draft', title: '原稿', content: '第一批未登记正文', filePath: file });
+  assert.equal((await request(batch.id, first.id, 'PUT')).status, 200);
+  assert.deepEqual(writes, [file]);
+  assert.equal((await request(other.id, next.id, 'PUT')).status, 409);
+});
+
+test('早报和文章终稿在旧日期目录里均须核对已存在文件的归属', async t => {
+  const { root, batch, first, request, writes } = draftFixture(t);
+  const dir = join(root, 'articles', batch.batch_date);
+  const article = dir + '-' + first.candidate_id.toLowerCase();
+  mkdirSync(join(dir, 'daily'), { recursive: true });
+  mkdirSync(article, { recursive: true });
+  writeFileSync(join(dir, 'daily', '03-FINAL.md'), '未登记早报');
+  writeFileSync(join(article, '09-FINAL.md'), '未登记终稿');
+  assert.equal((await request(batch.id, null, 'PUT', 'daily-final')).status, 409);
+  assert.equal((await request(batch.id, first.id, 'PUT', 'final')).status, 409);
+  assert.deepEqual(writes, []);
 });
