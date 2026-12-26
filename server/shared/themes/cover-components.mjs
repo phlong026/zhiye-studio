@@ -165,15 +165,19 @@ export function splitTitleLines(title){
   if(charLength(text)<=COVER_LIMITS.lineChars)return [text];
   const lines=[];let rest=text;
   while(charLength(rest)>COVER_LIMITS.lineChars&&lines.length<COVER_LIMITS.titleLines-1){
-    const window=[...rest].slice(0,COVER_LIMITS.lineChars).join('');
+    const chars=[...rest];
+    const window=chars.slice(0,COVER_LIMITS.lineChars).join('');
+    const remainingCapacity=(COVER_LIMITS.titleLines-lines.length-1)*COVER_LIMITS.lineChars;
+    // 断点按 UTF-16 下标切片，行宽和剩余容量按完整字符计算。
+    const minChars=chars.length-remainingCapacity;
     // 可用断点：标点后；小数点（后随数字的 .）不算断点，避免切散 1.4 这类数值。
     // 强标点（逗号句号等）允许稍短的半行，弱断点（空格/连接号）太短不如硬切，保住每行信息量
     const breaks=[...window.matchAll(/[：:，,。.！!？?—\-·\s]/g)]
       .filter((match)=>!(match[0]==='.'&&/\d/.test(window[match.index+1]||'')))
       .map((match)=>({cut:match.index+1,strong:/[：:，,。！!？?]/.test(match[0])}))
-      .filter(({cut,strong})=>cut>=(strong?7:COVER_LIMITS.lineChars-3))
+      .filter(({cut,strong})=>charLength(window.slice(0,cut))>=Math.max(minChars,strong?7:COVER_LIMITS.lineChars-3))
       .map(({cut})=>cut);
-    const cut=breaks.length?breaks.at(-1):COVER_LIMITS.lineChars;
+    const cut=breaks.at(-1)??window.length;
     lines.push(rest.slice(0,cut).trim());
     rest=rest.slice(cut).trim();
   }
