@@ -980,3 +980,60 @@ test('恢复视频占位失败时同一段未转存视频只计一次', async ()
   assert.match(result.warning, /视频/);
   assert.deepEqual(f.created, []);
 });
+
+test('正文相同但标题层级、原始链接或批注发生变化的截断稿永不清理', async () => {
+  for (const edit of ['heading', 'style', 'link', 'comment', 'nested', 'marker']) {
+    const copy = feishuDocument(normalize({ ...note, truncated:true, blocks:[text('甲')] })).blocks;
+    const para=copy.at(-1);
+    if (edit==='heading') copy[copy.length-1]={block_type:3, heading1:para.text};
+    if (edit==='style') para.text.style={align:2};
+    if (edit==='link') para.text.elements[0].text_run.text_element_style={link:{url:'https://example.org/changed'}};
+    if (edit==='comment') para.comment_ids=['outside'];
+    if (edit==='nested') para.children=['manual'];
+    if (edit==='marker') copy.push(copy.splice(header+1,1)[0]);
+    const docs={goodDoc:structuredClone(full),editedDoc:copy};
+    const f=setup(docs);
+    const result=await f.save(access);
+    assert.equal(result.reused,true);
+    assert.deepEqual(f.removed,[],edit);
+    assert.deepEqual(f.written,[],edit);
+  }
+});
+
+test('同字不同样式或链接不能复用或删除，保存时间宽容仅用于生成的引用区', async () => {
+  for (const edit of ['bold', 'url', 'quote']) {
+    const customNote={...note,blocks:[{type:'blockquote',runs:[{text:'⏰ 剪存时间：2026-12-22 10:10:10 (UTC+8)'}]}]};
+    const copy=feishuDocument(normalize(customNote)).blocks;
+    const run=copy.at(-1).quote.elements[0].text_run;
+    if (edit==='quote') run.content=run.content.replace('10:10:10','12:34:56');
+    else run.text_element_style=edit==='bold'?{bold:true}:{link:{url:'https://example.org/changed'}};
+    const f=setup({editedDoc:copy},{note:customNote});
+    const result=await f.save(access);
+    assert.doesNotMatch(result.url,/editedDoc$/,edit);
+    assert.deepEqual(f.removed,[]);
+  }
+});
+
+test('删除前完整稿在同一秒被改动时保留残稿', async () => {
+  const docs = { goodDoc: structuredClone(full), badDoc: structuredClone(partial) };
+  const f = setup(docs, {
+    scan(n, current) {
+      if (n === 3) current.goodDoc.pop();
+    },
+  });
+  const result = await f.save(access);
+  assert.deepEqual(f.removed, []);
+  assert.ok(result.warning);
+});
+
+test('截断稿只接受原位置的末段前缀，保留拆段、改写和缺失中段的文档', async () => {
+  const fullNote = { ...note, blocks: [text('中文'), text('正文'), image] };
+  const good = feishuDocument(normalize(fullNote)).blocks;
+  good.at(-1).image.token = 'validImage';
+  for (const [parts, remove] of [[['中文', '正'], true], [['中', '文正'], false], [['改写'], false], [['正文'], false]]) {
+    const old = feishuDocument(normalize({ ...fullNote, truncated: true, blocks: parts.map(text) })).blocks;
+    const f = setup({ goodDoc: structuredClone(good), oldDoc: old }, { note: fullNote });
+    await f.save(access);
+    assert.deepEqual(f.removed, remove ? ['oldDoc'] : [], parts.join('|'));
+  }
+});

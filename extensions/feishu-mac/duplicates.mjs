@@ -78,7 +78,7 @@ function sameByline(actual, submitted, prefix) {
   return date(actual[0].content) && date(submitted[0].content);
 }
 
-function sameBlock(row, expected, byline = '') {
+function sameBlock(row, expected, { byline, generatedTime, prefix } = {}) {
   if (!row || row.block_type !== expected.block_type || row.children?.length || row.comment_ids?.length) return false;
   if (row.block_type === 27) return !!row.image?.token && !row.image.caption?.content;
   if (row.block_type === 22) return !!row.divider;
@@ -87,9 +87,16 @@ function sameBlock(row, expected, byline = '') {
   if ((style?.align && style.align !== 1) || style?.folded) return false;
   const actual = textRuns(row[key]?.elements),
     submitted = textRuns(expected[key].elements);
-  if (!actual || !submitted || actual.length !== submitted.length) return false;
+  if (!actual || !submitted) return false;
+  if (prefix) {
+    return actual.length > 0 && actual.length <= submitted.length && actual.every((run, i) =>
+      run.content && run.signature === submitted[i].signature &&
+      (i === actual.length - 1 ? submitted[i].content.startsWith(run.content) : submitted[i].content === run.content)
+    );
+  }
+  if (actual.length !== submitted.length) return false;
   // 剪存时间随保存时刻变化，只核对固定前缀、时分秒格式和时区，避免重复推送被当成另一篇。
-  const timeBlock =
+  const timeBlock = generatedTime &&
     expected.block_type === 15 &&
     submitted.length === 1 &&
     saveTime.test(submitted[0].content);
@@ -153,28 +160,14 @@ async function inspect(call, id, expected, untouched) {
     if (token && !sameBlock(row, expectedBlock)) return;
     return { blockId: row.block_id, token };
   }
+  function matches(row, index) {
+    return sameBlock(row, expected.blocks[index], {
+      byline: index === expected.header ? expected.byline : '',
+      generatedTime: expected.header > 1 && index === 1,
+    });
+  }
   function inspectContent(offset) {
     const content = expected.blocks.slice(offset);
-    if (offset < 0 || content.length < 0) return;
-    function isImageFallback(row, index) {
-      const image = imageAt.get(index);
-      return !!image && sameBlock(row, feishuImageLink(image.src));
-    }
-    function isVideoFallback(row, index) {
-      const video = videoAt.get(index);
-      return !!video && sameBlock(row, feishuVideoLink(expected.url, video.videoIndex));
-    }
-    function copy(state, patch) {
-      return {
-        k: state.k,
-        top: state.top,
-        photos: state.photos.map((photo) => ({ ...photo })),
-        videos: state.videos.map((video) => ({ ...video })),
-        fallbacks: state.fallbacks.map((fallback) => ({ ...fallback })),
-        fallback: state.fallback,
-        ...patch,
-      };
-    }
     function result(state, matched) {
       const imageFallbacks = state.fallbacks.filter((fallback) => fallback.kind !== 'video').length;
       const videoFallbacks = state.fallbacks.filter((fallback) => fallback.kind === 'video').length;
@@ -221,100 +214,35 @@ async function inspect(call, id, expected, untouched) {
         const expectedIndex = offset + index;
         const expectedBlock = content[index];
         const row = body[state.k];
-        if (expectedBlock.block_type === 27) {
-          const image = imageAt.get(expectedIndex);
-          if (!image) continue;
-          const matched = imageState(row, expectedBlock);
-          if (matched) {
-            const copied = copy(state, {
-              k: state.k + 1,
-              top: state.top + 1,
-              photos: [
-                ...state.photos,
-                {
-                  index: expectedIndex,
-                  blockId: matched.blockId,
-                  token: matched.token,
-                  position: state.top,
-                },
-              ],
-            });
-            add(copied);
-            if (isImageFallback(body[state.k + 1], expectedIndex)) {
-              const paired = copy(copied, {
-                k: state.k + 2,
-                top: state.top + 2,
-                fallback: true,
-              });
-              paired.photos.at(-1).extraIndex = state.top + 1;
-              add(paired);
-            }
-          }
-          if (isImageFallback(row, expectedIndex))
-            add(
-              copy(state, {
-                k: state.k + 1,
-                top: state.top + 1,
-                fallback: true,
-                fallbacks: [
-                  ...state.fallbacks,
-                  { kind: 'image', index: expectedIndex, position: state.top },
-                ],
-              })
-            );
+        const video = expectedBlock.block_type === 23;
+        if (!video && expectedBlock.block_type !== 27) {
+          if (matches(row, expectedIndex)) add({ ...state, k: state.k + 1, top: state.top + 1 });
           continue;
         }
-        if (expectedBlock.block_type === 23) {
-          const video = videoAt.get(expectedIndex);
-          if (!video) continue;
-          const matched = fileState(row, body[state.k + 1], video);
-          if (matched) {
-            const copied = copy(state, {
-              k: state.k + 2,
-              top: state.top + 1,
-              videos: [
-                ...state.videos,
-                {
-                  index: expectedIndex,
-                  blockId: matched.blockId,
-                  uploadId: matched.uploadId,
-                  token: matched.token,
-                  position: state.top,
-                },
-              ],
-            });
-            add(copied);
-            if (isVideoFallback(body[state.k + 2], expectedIndex)) {
-              const paired = copy(copied, {
-                k: state.k + 3,
-                top: state.top + 2,
-                fallback: true,
-              });
-              paired.videos.at(-1).extraIndex = state.top + 1;
-              add(paired);
-            }
+        const media = (video ? videoAt : imageAt).get(expectedIndex);
+        if (!media) continue;
+        const link = video ? feishuVideoLink(expected.url, media.videoIndex) : feishuImageLink(media.src);
+        const matched = video ? fileState(row, body[state.k + 1], media) : imageState(row, expectedBlock);
+        const position = state.top;
+        if (matched) {
+          // A video occupies a view + child but only one position on the page.
+          // Branches share immutable prefixes, including for a partially recovered pair.
+          const k = state.k + (video ? 2 : 1);
+          const field = video ? 'videos' : 'photos';
+          const item = { index: expectedIndex, ...matched, position };
+          add({ ...state, k, top: position + 1, [field]: [...state[field], item] });
+          if (sameBlock(body[k], link)) {
+            add({ ...state, k: k + 1, top: position + 2, fallback: true,
+              [field]: [...state[field], { ...item, extraIndex: position + 1 }] });
           }
-          if (isVideoFallback(row, expectedIndex))
-            add(
-              copy(state, {
-                k: state.k + 1,
-                top: state.top + 1,
-                fallback: true,
-                fallbacks: [
-                  ...state.fallbacks,
-                  {
-                    kind: 'video',
-                    index: expectedIndex,
-                    position: state.top,
-                    videoIndex: video.videoIndex,
-                  },
-                ],
-              })
-            );
-          continue;
         }
-        if (sameBlock(row, expectedBlock, expectedIndex === expected.header ? expected.byline : ''))
-          add(copy(state, { k: state.k + 1, top: state.top + 1 }));
+        if (sameBlock(row, link)) {
+          const fallback = video
+            ? { kind: 'video', index: expectedIndex, position, videoIndex: media.videoIndex }
+            : { kind: 'image', index: expectedIndex, position };
+          add({ ...state, k: state.k + 1, top: position + 1, fallback: true,
+            fallbacks: [...state.fallbacks, fallback] });
+        }
       }
       if (ambiguous || !next.size) {
         completed = false;
@@ -340,143 +268,43 @@ async function inspect(call, id, expected, untouched) {
     const previous = inspectContent(expected.header);
     if (previous) return { id, ...previous, fingerprint, legacy: true };
   }
-  if (expected.truncated || top.length <= expected.header + 1) return;
-  const generatedHeader = expected.blocks.slice(0, expected.header + 1);
-  if (!generatedHeader.every((block, index) => sameBlock(top[index], block, index === expected.header ? expected.byline : '')))
-    return;
-  const warning = '原帖尚未完全展开，仅保留已显示的部分。';
-  const warningBlock = {
+  // Only the generated warning directly below the byline identifies a truncated clip.
+  // Never merge text across paragraphs: a heading or manual paragraph break is an edit.
+  const marker = expected.header + 1;
+  if (expected.truncated || top.length <= marker + 1 || top.length > expected.blocks.length + 1) return;
+  for (let i = 0; i < marker; i++) if (!matches(top[i], i)) return;
+  if (!sameBlock(top[marker], {
     block_type: 15,
-    quote: { elements: [{ text_run: { content: warning } }] },
-  };
-  const textKeys = ['text', 'heading1', 'heading2', 'heading3', 'heading4', 'heading5', 'heading6',
-    'bullet', 'ordered', 'code', 'quote'];
-  const blockRuns = (block) => {
-    const key = textKeys.find((name) => block?.[name]?.elements);
-    return key ? textRuns(block[key].elements) : null;
-  };
-  const appendRuns = (target, source) => {
-    for (const run of source) {
-      if (target.at(-1)?.signature === run.signature) target.at(-1).content += run.content;
-      else target.push({ ...run });
-    }
-  };
-  const kind = (block) =>
-    block.block_type === 23 ? 'video' : block.block_type === 27 ? 'image' : block.block_type === 22 ? 'divider' : 'text';
-  const expectedItems = expected.blocks.slice(expected.header + 1).map(kind);
-  const expectedBody = expected.blocks.slice(expected.header + 1);
-  const expectedRuns = [];
-  for (const block of expected.blocks.slice(expected.header + 1)) {
-    const runs = blockRuns(block);
-    if (runs) appendRuns(expectedRuns, runs);
-  }
-  let warnings = 0;
-  const candidateItems = [];
-  const candidateRuns = [];
-  const imageFiles = [];
-  const videoFiles = [];
-  for (const [offset, row] of top.slice(expected.header + 1).entries()) {
-    if (!row || row.comment_ids?.length) return;
-    if (sameBlock(row, warningBlock)) {
-      warnings++;
-      continue;
-    }
-    const expectedItem = expectedBody[candidateItems.length];
-    const expectedIndex = expected.header + 1 + candidateItems.length;
-    const position = expected.header + 1 + offset;
-    if (row.block_type === 27) {
-      if (expectedItem?.block_type !== 27) return;
-      const matched = imageState(row, expectedItem);
-      if (!matched) return;
-      imageFiles.push({
-        index: expectedIndex,
-        blockId: matched.blockId,
-        token: matched.token,
-        position,
-      });
-      candidateItems.push('image');
-      continue;
-    }
-    if (row.block_type === 33) {
-      if (expectedItem?.block_type !== 23) return;
-      const video = videoAt.get(expectedIndex);
+    quote: { elements: [{ text_run: { content: '原帖尚未完全展开，仅保留已显示的部分。' } }] },
+  })) return;
+  const photos = [], videos = [];
+  let shortened = false;
+  for (let position = marker + 1; position < top.length; position++) {
+    const index = position - 1;
+    const row = top[position];
+    const block = expected.blocks[index];
+    if (block.block_type === 27) {
+      const image = imageState(row, block);
+      if (!image?.token) return;
+      photos.push({ index, ...image, position });
+    } else if (block.block_type === 23) {
+      const video = videoAt.get(index);
       if (!video) return;
-      const child = rows.find((entry) => entry.block_id === row.children?.[0]);
-      const matched = fileState(row, child, video);
-      if (!matched) return;
-      videoFiles.push({ ...matched, video, position });
-      candidateItems.push('video');
-      continue;
+      const file = fileState(row, body[position + videos.length + 1], video);
+      if (!file?.token) return;
+      videos.push({ index, ...file, position });
+    } else if (!matches(row, index)) {
+      if (position !== top.length - 1 || !sameBlock(row, block, { prefix: true })) return;
+      shortened = true;
     }
-    if (row.block_type === 22 && row.divider) {
-      candidateItems.push('divider');
-      continue;
-    }
-    const runs = blockRuns(row);
-    if (!runs?.length) return;
-    candidateItems.push('text');
-    appendRuns(candidateRuns, runs);
   }
-  if (
-    warnings !== 1 ||
-    candidateItems.length > expectedItems.length ||
-    candidateItems.some((value, index) => value !== expectedItems[index])
-  )
-    return;
-  const shortened = candidateRuns.map((run) => run.content).join('');
-  const expectedText = expectedRuns.map((run) => run.content).join('');
-  if (
-    (!shortened && expectedText) ||
-    shortened.length > expectedText.length ||
-    candidateRuns.length > expectedRuns.length
-  )
-    return;
-  let partial = false;
-  for (let index = 0; index < candidateRuns.length; index++) {
-    const actual = candidateRuns[index],
-      submitted = expectedRuns[index];
-    if (actual.signature !== submitted.signature) return;
-    if (index < candidateRuns.length - 1) {
-      if (actual.content !== submitted.content) return;
-    } else if (!submitted.content.startsWith(actual.content)) return;
-    else partial = actual.content.length < submitted.content.length;
-  }
-  if (
-    !partial &&
-    candidateRuns.length >= expectedRuns.length &&
-    candidateItems.length >= expectedItems.length
-  )
-    return;
-  const usedImages = new Set();
-  const photos = [];
-  for (const file of imageFiles) {
-    if (usedImages.has(file.index) || !file.token) return;
-    usedImages.add(file.index);
-    photos.push({
-      index: file.index,
-      blockId: file.blockId,
-      token: file.token,
-      position: file.position,
-    });
-  }
-  const usedVideos = new Set();
-  const videos = [];
-  for (const file of videoFiles) {
-    if (usedVideos.has(file.video.index)) return;
-    usedVideos.add(file.video.index);
-    videos.push({
-      index: file.video.index,
-      blockId: file.blockId,
-      uploadId: file.uploadId,
-      token: file.token,
-      position: file.position,
-    });
-  }
+  if (body.length !== top.length + videos.length) return;
+  if (!shortened && top.length === expected.blocks.length + 1) return;
   return {
     id,
     photos,
     videos,
-    length: shortened.length + candidateItems.length,
+    length: top.length - 1,
     fallbacks: [],
     fallback: false,
     recoverable: false,
@@ -584,6 +412,9 @@ export async function cleanPartial(call, folder, access, expected, before, keep,
       ) {
         return { removed, warning: '文档位置或内容已变化，已停止清理。' };
       }
+      const currentKeeper = await inspect(call, keep, expected, false);
+      if (!currentKeeper?.complete || currentKeeper.fingerprint !== keeper.fingerprint)
+        return { removed, warning: '完整稿已变化，已保留副本。' };
       const currentCandidate = await inspect(call, old.id, expected, false);
       if (
         !currentCandidate ||
