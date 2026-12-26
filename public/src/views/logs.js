@@ -13,10 +13,12 @@ let logsPoller = null;
 let traceDetailRecords = new Map();
 let traceReplayFixture = null;
 let traceSegmentFilter = null;
-let tracePoller = null;
-let activeTraceId = "";
-let traceFingerprint = "";
-let traceRefreshInFlight = false;
+// 同一运行也可能关闭后立即重开，每次打开都有自己的请求和轮询。
+let activeTrace = null;
+
+function isCurrentTrace(trace) {
+  return trace && trace === activeTrace && document.getElementById("run-trace-dialog")?.open;
+}
 let traceWaterfallExpanded = new Set();
 let traceWaterfallFilterId = "";
 const TRACE_OVERVIEW_MIN_HEIGHT = 0;
@@ -179,11 +181,11 @@ function runInputData(runInput) {
 }
 
 function inputDownloadUrl(stageId = '', attempt = null) {
-  if (!activeTraceId) return '';
+  if (!activeTrace) return '';
   const query = new URLSearchParams();
   if (stageId) query.set('stageId', stageId);
   if (attempt != null) query.set('attempt', String(attempt));
-  return `/api/runs/${encodeURIComponent(activeTraceId)}/input/download${query.toString() ? `?${query}` : ''}`;
+  return `/api/runs/${encodeURIComponent(activeTrace.id)}/input/download${query.toString() ? `?${query}` : ''}`;
 }
 
 function modelInputForCall(call, replayFixture, runInput) {
@@ -605,12 +607,10 @@ function bindLogs() {
     event.preventDefault();
     focusTraceModelCall(button.dataset.focusModelCall);
   });
-  document.getElementById("run-trace-dialog")?.addEventListener("close", () => {
-    tracePoller?.cancel();
-    tracePoller = null;
-    activeTraceId = "";
-    traceFingerprint = "";
-    traceRefreshInFlight = false;
+  document.getElementById("run-trace-dialog")?.addEventListener("close", (event) => {
+    if (event.currentTarget.open) return;
+    activeTrace?.poller?.cancel();
+    activeTrace = null;
     traceWaterfallExpanded = new Set();
     traceWaterfallFilterId = "";
     document.body.classList.remove("run-trace-open");
@@ -829,11 +829,14 @@ function renderRunTrace(trace, metrics, rootRunId, replayFixture = null, runInpu
 }
 
 async function runTraceAction(action, rootRunId) {
+  const trace = activeTrace;
+  if (!isCurrentTrace(trace) || trace.id !== String(rootRunId)) return;
   if (action === "cancel" && !window.confirm("确认取消当前运行？已完成的步骤不会回滚。")) return;
   const actions = document.getElementById("run-trace-summary");
   actions?.querySelectorAll("[data-run-action]").forEach((button) => { button.disabled = true; });
   try {
     const result = await request(`/api/runs/${encodeURIComponent(rootRunId)}/${action}`, { method: "POST", body: "{}" });
+    if (!isCurrentTrace(trace)) return;
     if (result?.code === "RUN_ENTRY_CONTEXT_REQUIRED") toast(`请从「${result.entryPoint || "原业务入口"}」提交恢复请求（resumeFrom=${result.resumeFrom}）`, "error");
     else if (result?.requeued) {
       const nextRootRunId = result.newRootRunId || (result.id ? `job:${result.id}` : rootRunId);
@@ -841,9 +844,12 @@ async function runTraceAction(action, rootRunId) {
       await openRunTrace(nextRootRunId);
     } else { toast(action === "cancel" ? "取消请求已提交" : `${action === "resume" ? "恢复" : "重试"}预检完成`); await openRunTrace(rootRunId); }
   } catch (error) {
+    if (!isCurrentTrace(trace)) return;
     if (error.data?.code === "RUN_ENTRY_CONTEXT_REQUIRED") toast(`请从「${error.data.entryPoint || "原业务入口"}」提交恢复请求（resumeFrom=${error.data.resumeFrom}）`, "error");
     else throw error;
-  } finally { actions?.querySelectorAll("[data-run-action]").forEach((button) => { button.disabled = false; }); }
+  } finally {
+    if (isCurrentTrace(trace)) actions?.querySelectorAll("[data-run-action]").forEach((button) => { button.disabled = false; });
+  }
 }
 
 async function fetchTraceSnapshot(id, includeReplay = false) {
@@ -857,13 +863,13 @@ async function fetchTraceSnapshot(id, includeReplay = false) {
   return { trace: results[0].value, metrics: results[1].status === "fulfilled" ? results[1].value : {}, runInput: results[2].status === "fulfilled" ? results[2].value : { input: { available: false, message: "运行输入加载失败" } }, replayFixture: includeReplay && results[3]?.status === "fulfilled" ? results[3].value : null };
 }
 
-async function refreshOpenRunTrace(id, { initial = false } = {}) {
+async function refreshOpenRunTrace(trace, { initial = false } = {}) {
+  const { id } = trace;
   const snapshot = await fetchTraceSnapshot(id, initial);
-  const dialog = document.getElementById("run-trace-dialog");
-  if (!dialog?.open || activeTraceId !== id) return { changed: false, active: false };
+  if (!isCurrentTrace(trace)) return { changed: false, active: false };
   const nextFingerprint = traceDataFingerprint(snapshot.trace, snapshot.metrics);
   const active = (snapshot.trace.runs || []).some((run) => ["running", "testing"].includes(run.status));
-  if (!initial && nextFingerprint === traceFingerprint) return { changed: false, active };
+  if (!initial && nextFingerprint === trace.fingerprint) return { changed: false, active };
   const selectedRef = document.querySelector("#run-trace-content .trace-row.is-selected")?.dataset.traceRef || "";
   const filterRef = document.querySelector("#run-trace-overview [data-trace-segment].is-active")?.dataset.traceSegmentRef || "";
   const detailWasOpen = !document.getElementById("run-trace-detail")?.hidden;
@@ -873,7 +879,7 @@ async function refreshOpenRunTrace(id, { initial = false } = {}) {
   const waterfallScrollTop = waterfallElement?.scrollTop || 0;
   const followContentTail = initial || shouldFollowScrollEnd(contentElement);
   const followWaterfallTail = initial || shouldFollowScrollEnd(waterfallElement);
-  traceFingerprint = nextFingerprint;
+  trace.fingerprint = nextFingerprint;
   if (initial && snapshot.replayFixture) traceReplayFixture = snapshot.replayFixture;
   renderRunTrace(snapshot.trace, snapshot.metrics, id, traceReplayFixture, snapshot.runInput);
   if (selectedRef && detailWasOpen) {
@@ -885,6 +891,7 @@ async function refreshOpenRunTrace(id, { initial = false } = {}) {
     if (segment) applyTraceSegmentFilter(segment);
   }
   requestAnimationFrame(() => {
+    if (!isCurrentTrace(trace)) return;
     const content = document.getElementById("run-trace-content");
     const waterfall = document.querySelector(".run-trace-waterfall-list");
     if (content) content.scrollTop = followContentTail ? content.scrollHeight : contentScrollTop;
@@ -895,23 +902,21 @@ async function refreshOpenRunTrace(id, { initial = false } = {}) {
   return { changed: true, active };
 }
 
-function startTraceAutoRefresh(id) {
-  tracePoller?.cancel();
-  activeTraceId = id;
-  tracePoller = poll(async () => {
-    const dialog = document.getElementById("run-trace-dialog");
-    if (!dialog?.open || activeTraceId !== id) return true;
-    if (traceRefreshInFlight) return false;
-    traceRefreshInFlight = true;
+function startTraceAutoRefresh(trace) {
+  trace.poller = poll(async () => {
+    if (!isCurrentTrace(trace)) return true;
     try {
-      const result = await refreshOpenRunTrace(id);
+      const result = await refreshOpenRunTrace(trace);
       return !result.active;
     } catch {
+      if (!isCurrentTrace(trace)) return true;
       setTraceLiveStatus("LIVE CAPTURE · 同步失败，稍后重试");
       return false;
-    } finally { traceRefreshInFlight = false; }
+    }
   }, { interval: RUN_TRACE_POLL_INTERVAL_MS, maxInterval: RUN_TRACE_POLL_INTERVAL_MS, timeout: Number.MAX_SAFE_INTEGER });
-  tracePoller.promise.catch(() => {});
+  trace.poller.promise.catch((error) => {
+    if (isCurrentTrace(trace)) setTraceLiveStatus(error.message);
+  });
 }
 
 async function openRunTrace(rootRunId) {
@@ -920,11 +925,9 @@ async function openRunTrace(rootRunId) {
   // Skills and system pages can open this dialog without initializing the logs view.
   // Bind the dialog close and trace controls before showing it from those entry points.
   bindLogs();
-  tracePoller?.cancel();
-  tracePoller = null;
-  activeTraceId = id;
-  traceFingerprint = "";
-  traceRefreshInFlight = false;
+  activeTrace?.poller?.cancel();
+  const trace = { id, fingerprint: "", poller: null };
+  activeTrace = trace;
   traceWaterfallExpanded = new Set();
   traceWaterfallFilterId = "";
   const dialog = document.getElementById("run-trace-dialog");
@@ -938,9 +941,10 @@ async function openRunTrace(rootRunId) {
   if (!dialog.open) { document.body.classList.add("run-trace-open"); dialog.showModal(); }
   setTraceLiveStatus("LIVE CAPTURE · 正在同步");
   try {
-    const result = await refreshOpenRunTrace(id, { initial: true });
-    if (result.active) startTraceAutoRefresh(id);
+    const result = await refreshOpenRunTrace(trace, { initial: true });
+    if (result.active && isCurrentTrace(trace)) startTraceAutoRefresh(trace);
   } catch (error) {
+    if (!isCurrentTrace(trace)) return;
     document.getElementById("run-trace-content").innerHTML = `<div class="empty-state">运行 Trace 加载失败：${escapeHtml(error.message || String(error))}</div>`;
     setTraceLiveStatus("LIVE CAPTURE · 加载失败");
   }

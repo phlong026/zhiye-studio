@@ -6,15 +6,17 @@ import { JOB_POLL_INTERVAL_MS } from "./constants.js";
 export function poll(task, { interval = JOB_POLL_INTERVAL_MS, factor = 1.5, maxInterval = 8000, timeout = 10 * 60 * 1000 } = {}) {
   let timer = null;
   let stopped = false;
+  let finish;
   const startedAt = Date.now();
   const promise = new Promise((resolve, reject) => {
+    finish = resolve;
     let delay = interval;
     const tick = async () => {
-      if (stopped) { resolve(null); return; }
+      if (stopped) return;
       if (Date.now() - startedAt > timeout) { reject(new Error("等待任务结果超时，请稍后在任务日志中查看")); return; }
       try {
         const done = await task();
-        if (stopped) { resolve(null); return; }
+        if (stopped) return;
         if (done) { resolve(true); return; }
       } catch (error) { reject(error); return; }
       delay = Math.min(delay * factor, maxInterval);
@@ -24,6 +26,6 @@ export function poll(task, { interval = JOB_POLL_INTERVAL_MS, factor = 1.5, maxI
   });
   return {
     promise,
-    cancel() { stopped = true; clearTimeout(timer); },
+    cancel() { stopped = true; clearTimeout(timer); finish(null); },
   };
 }
