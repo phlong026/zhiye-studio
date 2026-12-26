@@ -2,6 +2,7 @@
 // 可恢复的删除走「归档」（batches.lifecycle_status），本模块只服务已归档批次的彻底删除。
 import fs from 'node:fs';
 import path from 'node:path';
+import { retainLegacyArtifacts } from '../../../platform/artifacts/artifact-indexer.mjs';
 import { batchArticlesDir, batchTopicsDir, candidateArticleDir, candidateSocialCardDir } from '../../../platform/core/workspace-paths.mjs';
 
 function dirStats(dir) {
@@ -76,23 +77,8 @@ export function deleteBatchPermanently(workspaceRoot, store, batchId) {
   }
   const removedDirectories = [];
   const directories = batchWorkspaceDirs(workspaceRoot, store, batch);
-  // Some historical drafts were saved before artifact registration. Keep the
-  // path of any retained document in the same audit table as normal files so
-  // deleting the batch detaches it instead of allowing the next scan to claim it.
-  // A current ID directory can coexist with an older date directory. Look
-  // at the recorded document path even if its article track no longer exists.
-  if (store.sharesBatchDate(batch, { includeBreaking: true })) {
-    const articleRoot = path.resolve(workspaceRoot, 'articles');
-    for (const doc of store.listDocuments(batchId)) {
-      if (!doc.file_path) continue;
-      const file = path.resolve(doc.file_path);
-      const [name] = path.relative(articleRoot, file).split(path.sep);
-      if (name !== batch.batch_date && name.replace(/-[cs][0-9]+$/i, '') !== batch.batch_date) continue;
-      if (store.getArtifactByPath(file) || !fs.existsSync(file)) continue;
-      const stat = fs.lstatSync(file);
-      if (stat.isFile()) store.upsertArtifact({ batchId, candidateId: doc.candidate_row_id, kind: '历史文稿',
-        name: path.basename(file), path: file, size: stat.size, modifiedAt: stat.mtime.toISOString() });
-    }
+  if (batch.batch_type !== 'breaking' && store.sharesBatchDate(batch)) {
+    retainLegacyArtifacts(store, workspaceRoot, batch.batch_date);
   }
   for (const entry of directories) {
     if (entry.skipped || !fs.existsSync(entry.dir)) continue;

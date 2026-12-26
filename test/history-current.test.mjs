@@ -507,7 +507,8 @@ test('删除同日旧稿的原批次再重扫，不给剩下的批次继承、�
   assert.equal(readFileSync(file, 'utf8'), '第一批原稿');
 });
 
-for (const parallelDir of [false, true]) test('无产物登记的旧文件不因删除后重扫而改归属，已有 ID 目录=' + parallelDir, async t => {
+for (const tracked of [false, true]) for (const parallelDir of [false, true])
+test('删除后重扫不能收编旧稿，文稿登记=' + tracked + '，已有 ID 目录=' + parallelDir, async t => {
   const { root, store, batch, first, request } = draftFixture(t);
   const other = store.createBatch({ date: batch.batch_date, title: '同日另一批' });
   store.addHotspots(other.id, 'manual', [{ title: '同号候选' }]);
@@ -516,7 +517,7 @@ for (const parallelDir of [false, true]) test('无产物登记的旧文件不因
   mkdirSync(dir, { recursive: true });
   const file = join(dir, '04-draft.md');
   writeFileSync(file, '未登记的原稿');
-  store.saveDocument({ batchId: batch.id, candidateId: first.id, kind: 'draft', content: '未登记的原稿', filePath: file });
+  if (tracked) store.saveDocument({ batchId: batch.id, candidateId: first.id, kind: 'draft', content: '未登记的原稿', filePath: file });
   assert.equal(store.getArtifactByPath(file), null);
   if (parallelDir) {
     const current = join(root, 'articles', batch.id + '-' + first.candidate_id.toLowerCase());

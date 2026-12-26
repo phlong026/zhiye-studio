@@ -18,16 +18,40 @@ const known = new Map([
   ['hotspot-overview.html', '热点全景'],
 ]);
 
-function walk(root, maxDepth = 5, depth = 0) {
+function walk(root, maxDepth = 5, depth = 0, names = known) {
   if (depth > maxDepth || !fs.existsSync(root)) return [];
   const files = [];
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (entry.name.startsWith('.') || entry.name === 'node_modules' || entry.name === 'data') continue;
     const fullPath = path.join(root, entry.name);
-    if (entry.isDirectory()) files.push(...walk(fullPath, maxDepth, depth + 1));
-    else if (known.has(entry.name)) files.push(fullPath);
+    if (entry.isDirectory()) files.push(...walk(fullPath, maxDepth, depth + 1, names));
+    else if (entry.isFile() && names.has(entry.name)) files.push(fullPath);
   }
   return files;
+}
+
+// Before removing an owner, record still-ambiguous historical files while
+// all batches and documents are available. Only visit this date's legacy
+// subdirectories, even if an ID directory or a different track now exists.
+export function retainLegacyArtifacts(store, workspaceRoot, date) {
+  const names = new Map([...known, ['02-draft.md', '早报初稿'], ['03-FINAL.md', '早报终稿']]);
+  for (const group of ['articles', 'topics', 'social-cards']) {
+    const root = path.resolve(workspaceRoot, group);
+    if (!fs.existsSync(root) || !fs.lstatSync(root).isDirectory()) continue;
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.replace(/-(?:orchestrated|[cs][0-9]+)$/i, '') !== date) continue;
+      const dir = path.join(root, entry.name);
+      for (const file of walk(dir, 5, 0, names)) {
+        if (store.getArtifactByPath(file)) continue;
+        const docs = store.documentOwners(file);
+        const owner = docs.length === 1 ? docs[0] : null;
+        const stat = fs.statSync(file);
+        const name = path.basename(file);
+        store.upsertArtifact({ batchId: owner?.batch_id, candidateId: owner?.candidate_row_id,
+          kind: names.get(name), name, path: file, size: stat.size, modifiedAt: stat.mtime.toISOString() });
+      }
+    }
+  }
 }
 
 function batchLookup(batches) {

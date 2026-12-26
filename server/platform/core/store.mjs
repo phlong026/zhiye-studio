@@ -455,6 +455,10 @@ export class Store {
     return this.repositories.content.listAllDocuments();
   }
 
+  documentOwners(file) {
+    return this.db.prepare('SELECT batch_id, candidate_row_id FROM documents WHERE file_path=? LIMIT 2').all(file);
+  }
+
   workspaceBatches() {
     return this.db.prepare('SELECT id, batch_date, batch_type FROM batches').all();
   }
