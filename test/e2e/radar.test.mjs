@@ -509,6 +509,28 @@ test('热点雷达浏览器闭环：采集入队自动推荐、反馈、关注�
       assert.equal(routed.radarDisplay, 'none', '离开雷达后不能残留雷达内容');
       assert.notEqual(routed.logsDisplay, 'none');
 
+      // List requests can complete between opening the drawer and clicking its actions.
+      await page.evaluate(() => window.go('radar'));
+      await page.waitForSelector('#view-radar.view.active .radar-news-item', { visible: true, timeout: 15000 });
+      const unchanged = await page.evaluate(async () => {
+        const root = document.querySelector('#view-radar');
+        const row = root.querySelector('.radar-news-item');
+        const tab = root.querySelector('[data-tab][aria-pressed="true"]');
+        tab.click();
+        row.click();
+        const drawer = document.querySelector('#radar-event-drawer');
+        const button = drawer.querySelector('[data-follow]');
+        const note = drawer.querySelector('textarea');
+        note.value = '尚未保存的思路';
+        note.focus();
+        const limit = performance.now() + 5000;
+        while (row.isConnected && performance.now() < limit) await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return { refreshed: !row.isConnected, sameButton: button.isConnected, focused: document.activeElement === note,
+          text: drawer.querySelector('textarea')?.value };
+      });
+      assert.deepEqual(unchanged, { refreshed: true, sameButton: true, focused: true, text: '尚未保存的思路' });
+
       const unexpectedHttpErrors = httpErrors.filter((item) => !(
         item.status === 404 && item.method === 'GET'
         && new URL(item.url).pathname === `/api/batches/${batch.id}/breaking-analysis`

@@ -17,7 +17,7 @@ let mode="recommend",page=0,category="",version=0,timer,legacy=false,appliedHash
 let dimensionTab="who",dimensionFilter={dimension:"",value:""};
 let eventView="grouped";
 let visible=[];
-let drawerEventId="";
+let drawerEventId="",drawerHtml="";
 const activities=new Map();
 const queueKinds={analyze:"语义归组与近期事件标签",evaluate:"创作价值评估"};
 let queueNotice="";
@@ -577,11 +577,16 @@ function eventCard(event,index,opened,{drawer=false}={}){
   </article>`;
 }
 
-function renderEventDrawer(event){
+function renderEventDrawer(event,refresh=false){
   if(!eventDrawer)return;
   const opened=new Set([...eventDrawer.querySelectorAll("[data-event][open]")].map(el=>el.dataset.event).filter(Boolean));
   const index=Math.max(0,visible.findIndex(item=>String(item.id)===String(event.id)));
-  eventDrawer.querySelector("#radar-event-drawer-content").innerHTML=eventCard(event,index,opened,{drawer:true});
+  // A tab request can finish after the user opens the same event. Keep the
+  // focused textarea, selection and pending pointer target if nothing changed.
+  const html=eventCard(event,index,opened,{drawer:true});
+  if(refresh&&html===drawerHtml)return;
+  eventDrawer.querySelector("#radar-event-drawer-content").innerHTML=html;
+  drawerHtml=html;
 }
 
 function openEventDrawer(id){
@@ -605,7 +610,7 @@ function refreshEventDrawer(){
   if(!event){closeEventDrawer();return;}
   const note=eventDrawer.querySelector("[data-creative-note-form] textarea");
   const draft=note&&note.value!==note.defaultValue?note.value:null;
-  renderEventDrawer(event);
+  renderEventDrawer(event,true);
   if(draft!==null)eventDrawer.querySelector("[data-creative-note-form] textarea").value=draft;
 }
 
