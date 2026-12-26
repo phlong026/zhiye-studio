@@ -153,8 +153,10 @@ function bindDailyOverviewActions() {
     } else if (action === "article") {
       window.go("editor");
     } else if (action === "preview") {
+      state.previewCandidateId = "daily";
       window.go("preview");
     } else if (action === "cover") {
+      state.coverCandidateId = "daily";
       window.go("cover");
     } else if (action === "social") {
       const candidateId = Number(button.dataset.dailyOverviewSocial || 0);

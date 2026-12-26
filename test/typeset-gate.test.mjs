@@ -184,3 +184,19 @@ test('内部与外部排版对未审核、过期哈希和标题不合规返回�
     assert.deepEqual(responses[0],responses[1]);
   }
 });
+
+test('交付检查与封面设计共用旧终稿的正文标题，只有旧字段匹配时提示更新', async t => {
+  const { checkDelivery } = await import('../server/features/articles/application/delivery-check.mjs');
+  const { workdir, document } = fixture(t, { extraDocument: { title: '旧字段标题' } });
+  const images = path.join(workdir, 'images');
+  fs.mkdirSync(images);
+  fs.writeFileSync(path.join(images, 'cover.png'), 'cover');
+  const check = title => {
+    fs.writeFileSync(path.join(images, 'cover-ai-generation.json'), JSON.stringify({ title }));
+    return checkDelivery({ workdir, document, eligible: true, contentHash: hash(document.content) }).cover;
+  };
+  assert.equal(check('旧字段标题'), 'changed');
+  assert.equal(check('合规标题'), 'current');
+  document.content = '## 没有一级标题';
+  assert.equal(check('旧字段标题'), 'current');
+});

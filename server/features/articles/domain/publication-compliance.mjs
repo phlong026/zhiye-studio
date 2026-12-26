@@ -1,3 +1,7 @@
+import MarkdownIt from 'markdown-it';
+
+const markdown = new MarkdownIt({ html: false });
+
 const HIGH_IMPACT_DEFINITIONS = Object.freeze([
   { category: 'financial', label: '财经/资本市场', pattern: /IPO|上市|估值|融资|募资|市值|破产|债务|清算|投资回报|回购/i },
   { category: 'reputation', label: '名誉/负面指控', pattern: /诈骗|造假|违法|违规|骗局|跑路|欺诈|行贿|贿赂|侵占|偷税|割韭菜|压榨|剥削|性骚扰|霸凌|犯罪/i },
@@ -29,7 +33,14 @@ function sourceLevelOf(item) {
 }
 
 export function extractArticleTitle(article = '') {
-  return text(text(article).match(/^#\s+(.+)$/m)?.[1] || '');
+  const tokens = markdown.parse(String(article ?? ''), {});
+  const index = tokens.findIndex(token => token.type === 'heading_open' && token.tag === 'h1' && token.level === 0 && token.markup === '#');
+  return index < 0 ? '' : text(tokens[index + 1]?.content);
+}
+
+// 旧终稿可能尚未重新保存，封面设计与交付检查都以正文为准。
+export function articleCoverTitle(document) {
+  return extractArticleTitle(document.content) || text(document.title);
 }
 
 function claimText(item) {

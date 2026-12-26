@@ -11,14 +11,16 @@ import { findDocxImageItem } from "./docx-image-resolver.js";
 import { articleTopicTitle, getArticleTopicId, setArticleTopicId } from "../core/article-topic.js";
 
 let bound = false;
+let previewLoad = 0;
+let imageLoad = 0;
 function bindPreview() {
   if (bound) return;
   bound = true;
   document.getElementById("typeset-candidate").addEventListener("change", (event) => {
     const id = event.target.value;
     if (id && id !== "daily" && state.activeBatchId) setArticleTopicId(state.activeBatchId, Number(id), { silent: true });
-    renderProductionCandidate(id);
-    loadImageWorkspace(id).catch((error) => toast(error.message, "error"));
+    previewLoad++;
+    if (renderProductionCandidate(id)) loadImageWorkspace(id);
   });
   // 「生成文章封面图」引导：带着当前选中的文章跳转到封面页（state.coverCandidateId 由封面页消费）
   document.getElementById("goto-cover").addEventListener("click", () => {
@@ -111,8 +113,11 @@ async function createSlotImage(imageId) {
   const input={mode:'auto'};
   const candidateId=state.imageWorkspace?.candidateId;
   if(!candidateId||state.imageWorkspace?.daily)throw new Error('请先选择一篇文章候选');
+  const selection = layoutCheck;
   await request(`/api/candidates/${encodeURIComponent(candidateId)}/images/${encodeURIComponent(imageId)}/create`,{method:'POST',body:JSON.stringify(input)});
+  if (selection !== layoutCheck) return;
   await loadImageWorkspace(candidateId);
+  if (selection !== layoutCheck) return;
   const saved=state.imageWorkspace?.items?.find((entry)=>entry.id===imageId);
   toast(`${imageId} 已从选题采集来源自动配图${saved?.source?'；来源已记录':''}；确认后可单独上传 CDN`);
 }
@@ -285,15 +290,14 @@ function renderImageWorkspace() {
 }
 
 function candidateArtifacts(candidate) {
-  if (!state.productionPreview) return [];
-  if(candidate.daily){
-    return state.productionPreview.artifacts.filter((item)=>String(item.file_path||"").replaceAll("\\","/").toLowerCase().includes("/daily/"));
-  }
-  const cid = candidate.candidate_id.toLowerCase();
-  const bd = state.productionPreview.batch.batch_date.toLowerCase();
-  return state.productionPreview.artifacts.filter((item) => {
-    const fp = String(item.file_path || "").replaceAll("\\", "/").toLowerCase();
-    return fp.includes(bd) && fp.includes(cid);
+  const { batch, artifacts } = state.productionPreview;
+  const suffix = candidate.daily ? "/daily" : "-" + candidate.candidate_id;
+  const directories = [batch.id, batch.batch_date].filter(Boolean)
+    .map(key => ("/articles/" + key + suffix + "/").toLowerCase());
+  return artifacts.filter(item => {
+    if (item.candidate_row_id != null && String(item.candidate_row_id) !== String(candidate.id)) return false;
+    const path = "/" + String(item.file_path || "").replaceAll("\\", "/").toLowerCase();
+    return directories.some(dir => path.includes(dir));
   });
 }
 
@@ -301,9 +305,18 @@ let layoutCheck = 0;
 function renderProductionCandidate(candidateId) {
   const check = ++layoutCheck;
   const pp = state.productionPreview;
-  if (!pp) return;
+  if (!pp || pp.batch.id !== state.activeBatchId) return false;
   const candidate = pp.candidates.find((c) => String(c.id) === String(candidateId));
-  if (!candidate) return;
+  if (!candidate) {
+    renderPreviewPending(pp.topicRows.find(item => String(item.id) === String(candidateId)));
+    return false;
+  }
+  state.imageWorkspace = null;
+  document.getElementById("image-slot-list")?.replaceChildren();
+  for (const id of ["run-local-typeset", "goto-cover"]) {
+    const button = document.getElementById(id);
+    if (button) button.disabled = false;
+  }
   const artifacts = candidateArtifacts(candidate);
   const names = new Set(artifacts.map((a) => a.name));
   const steps = candidate.daily
@@ -314,7 +327,10 @@ function renderProductionCandidate(candidateId) {
   const htmlArtifact = artifacts.find((a) => a.name === 'article.ai.html');
   const proofEmpty = document.getElementById('proof-empty');
   const proofFrame = document.getElementById('proof-frame');
-  if (proofEmpty) proofEmpty.hidden = Boolean(htmlArtifact);
+  if (proofEmpty) {
+    proofEmpty.hidden = Boolean(htmlArtifact);
+    if (!htmlArtifact) proofEmpty.innerHTML = '当前文章尚未生成 <code>article.ai.html</code><br><small>点击上方“生成 / 更新排版 HTML”</small>';
+  }
   if (proofFrame) proofFrame.hidden = !htmlArtifact;
   if (proofFrame) proofFrame.src = htmlArtifact ? '/api/artifacts/' + htmlArtifact.id + '/content?preview=phone&v=' + encodeURIComponent(htmlArtifact.modified_at) : 'about:blank';
   const copyBtn = document.getElementById('copy-typeset-html');
@@ -339,6 +355,7 @@ function renderProductionCandidate(candidateId) {
   const deliveries = artifacts.filter((a) => [candidate.daily?'03-FINAL.md':'09-FINAL.md','article.ai.html'].includes(a.name));
   const dl = document.getElementById('delivery-links');
   if (dl) dl.innerHTML = deliveries.length ? deliveries.map((item) => '<div class="delivery-item"><small>' + escapeHtml(item.kind) + '</small><a href="/api/artifacts/' + item.id + '/content" target="_blank">' + escapeHtml(item.name) + '</a></div>').join('') : '<div class="empty-state">尚无可交付文件</div>';
+  return true;
 }
 
 function renderPreviewPending(topic = null) {
@@ -353,7 +370,7 @@ function renderPreviewPending(topic = null) {
   if (proofFrame) { proofFrame.hidden = true; proofFrame.src = 'about:blank'; }
   if (proofEmpty) {
     proofEmpty.hidden = false;
-    proofEmpty.innerHTML = `<b>${escapeHtml(topic?.candidate_id || '')} · ${escapeHtml(topic?.hotspot_title || articleTopicTitle(topic))}</b><br>该选题尚未生成终稿，还不能排版。<br><a class="primary-button" href="#editor">去文章编辑器</a>`;
+    proofEmpty.innerHTML = `<b>${escapeHtml(topic?.candidate_id || '')} · ${escapeHtml(topic?.hotspot_title || articleTopicTitle(topic || {}))}</b><br>该选题尚未生成终稿，还不能排版。<br><a class="primary-button" href="#editor">去文章编辑器</a>`;
   }
   const status = document.getElementById('typeset-status');
   if (status) {
@@ -369,8 +386,13 @@ function renderPreviewPending(topic = null) {
 }
 
 async function loadProductionPreview() {
+  const version = ++previewLoad;
   const batch = state.batches.find((b) => b.id === state.activeBatchId);
-  if (!batch) return;
+  if (!batch) {
+    state.productionPreview = null;
+    renderPreviewPending();
+    return;
+  }
   const preferred = state.previewCandidateId;
   state.previewCandidateId = null;
   const prevId = document.getElementById("typeset-candidate")?.value;
@@ -380,6 +402,7 @@ async function loadProductionPreview() {
     request(`/api/batches/${encodeURIComponent(batch.id)}/documents`),
     request(`/api/batches/${encodeURIComponent(batch.id)}/candidates?kind=hotspot`),
   ]);
+  if (version !== previewLoad || state.activeBatchId !== batch.id) return;
   const artifacts = allArtifacts.filter((item) => item.batch_id === batch.id);
   const finalIds = new Set(documents.filter((d) => d.kind === "final").map((d) => d.candidate_row_id));
   const ready = candidates.filter((c) => finalIds.has(c.id));
@@ -400,15 +423,16 @@ async function loadProductionPreview() {
   const hotspotIds = new Set(hotspotCandidates.map((c) => Number(c.id)));
   const customCandidates = candidates.filter((c) => !hotspotIds.has(Number(c.id)));
   const topicRows = [...hotspotCandidates, ...customCandidates];
-  state.productionPreview = { batch, artifacts, candidates: ready };
+  if (dailyFinal) topicRows.unshift(ready[0]);
+  state.productionPreview = { batch, artifacts, candidates: ready, topicRows };
   const select = document.getElementById("typeset-candidate");
   if (select) {
     const optionRows = topicMode ? topicRows : ready;
     select.innerHTML = optionRows.length
-      ? optionRows.map((item) => `<option value="${item.id}">${escapeHtml(item.candidate_id)} · ${escapeHtml(item.hotspot_title || articleTopicTitle(item))}${topicMode && !readyIds.has(Number(item.id)) ? "（待终稿）" : ""}</option>`).join("")
+      ? optionRows.map((item) => `<option value="${item.id}">${escapeHtml(item.candidate_id)} · ${escapeHtml(item.hotspot_title || articleTopicTitle(item))}${topicMode && !item.daily && !readyIds.has(Number(item.id)) ? "（待终稿）" : ""}</option>`).join("")
       : '<option value="">缺少 09-FINAL.md</option>';
     const candidatePreference = preferred ?? (selectedStored ? selectedStored.id : (storedCandidate ? storedId : prevId));
-    const selected = topicMode ? selectedStored : (ready.find((c) => String(c.id) === String(candidatePreference)) || ready[0] || null);
+    const selected = preferred === "daily" ? ready.find(item => item.daily) : topicMode ? selectedStored : (ready.find((c) => String(c.id) === String(candidatePreference)) || ready[0] || null);
     select.value = selected ? String(selected.id) : "";
     select.disabled = !optionRows.length;
   }
@@ -418,41 +442,49 @@ async function loadProductionPreview() {
     prov.innerHTML = `<option value="">跟随阶段模型路由</option>${providerOptions("")}`;
     if (previous && [...prov.options].some((option) => option.value === previous)) prov.value = previous;
   }
-  const canTypeset = selectedStored ? readyIds.has(Number(selectedStored.id)) : ready.length > 0;
-  const statusEl = document.getElementById("typeset-status");
-  if (statusEl && !canTypeset && !pendingTopic) statusEl.innerHTML = '还没有终稿（09-FINAL.md），请先到 <a href="#editor">文章编辑器</a> 保存终稿。';
-  const btn = document.getElementById("run-local-typeset");
-  if (btn) btn.disabled = !canTypeset;
-  const gotoCoverBtn = document.getElementById("goto-cover");
-  if (gotoCoverBtn) gotoCoverBtn.disabled = !canTypeset;
-  if (pendingTopic) {
-    renderPreviewPending(pendingTopic);
+  if (preferred === "daily" && !dailyFinal) {
+    renderPreviewPending({ candidate_id: "早报", hotspot_title: "每日早报" });
     return;
   }
-  // 渲染对象必须与下拉选中项一致（此前写死 ready[0]，下拉显示 B、内容却是 A）
-  const selectedId = select?.value || ready[0]?.id;
-  if (canTypeset || ready.length) {
-    renderProductionCandidate(selectedId);
-    loadImageWorkspace(selectedId);
+  if ((pendingTopic && preferred !== "daily") || !ready.length) {
+    renderPreviewPending(pendingTopic);
+    if (!pendingTopic) {
+      const status = document.getElementById("typeset-status");
+      if (status) status.innerHTML = '还没有终稿（09-FINAL.md），请先到 <a href="#editor">文章编辑器</a> 保存终稿。';
+    }
+    return;
   }
+  const selectedId = select?.value || ready[0]?.id;
+  if (renderProductionCandidate(selectedId)) loadImageWorkspace(selectedId);
 }
 
 async function loadImageWorkspace(candidateId) {
   const stage = document.getElementById('image-stage');
-  if(candidateId==="daily"){
-    if(stage)stage.hidden=false;
-    const ws=await request(`/api/batches/${encodeURIComponent(state.activeBatchId)}/daily/images`);
-    state.imageWorkspace=Object.assign({},ws,{candidateId:"daily",daily:true});
-    renderImageWorkspace();
+  if (!candidateId) {
+    imageLoad++;
+    state.imageWorkspace = null;
+    if (stage) stage.hidden = true;
+    const button = document.getElementById('run-local-typeset');
+    if (button) button.disabled = true;
     return;
   }
-  if (!candidateId) { state.imageWorkspace = null; if(stage)stage.hidden = true; document.getElementById('run-local-typeset') && (document.getElementById('run-local-typeset').disabled = true); return; }
+  const pp = state.productionPreview;
+  const id = String(candidateId);
+  if (!pp || pp.batch.id !== state.activeBatchId || !pp.candidates.some(item => String(item.id) === id)
+      || document.getElementById('typeset-candidate')?.value !== id) return;
+  const version = ++imageLoad;
+  const selection = layoutCheck;
+  const current = () => selection === layoutCheck && version === imageLoad && pp.batch.id === state.activeBatchId;
   if (stage) stage.hidden = false;
   try {
-    const ws = await request('/api/candidates/' + candidateId + '/images');
-    state.imageWorkspace = Object.assign({}, ws, {candidateId:candidateId});
+    const ws = await request(id === 'daily'
+      ? `/api/batches/${encodeURIComponent(pp.batch.id)}/daily/images`
+      : '/api/candidates/' + id + '/images');
+    if (!current()) return;
+    state.imageWorkspace = { ...ws, candidateId: id, daily: id === 'daily' };
     renderImageWorkspace();
   } catch (error) {
+    if (!current()) return;
     state.imageWorkspace = null;
     const status = document.getElementById('image-stage-status');
     if (status) status.textContent = '配图信息读取失败（网络或服务异常）：' + error.message;
@@ -471,11 +503,18 @@ async function saveLocalImageAsset(id, droppedFile = null) {
   if (!supported) throw new Error("仅支持 PNG、JPEG、GIF 或 WebP 图片");
   if (file.size > MAX_IMAGE_BYTES) throw new Error("单张图片不能超过 8MB");
   const status = card.querySelector(".image-slot-status");
+  if (!state.imageWorkspace) return;
+  // 读取文件前固定写入目标，不能用读取完成时的下拉框或图位。
+  const selection = layoutCheck;
+  const { candidateId } = state.imageWorkspace;
+  const target = `${imageApiBase()}/${encodeURIComponent(id)}`;
   if (status) status.textContent = "正在保存到本地…";
   try {
     const payload = { fileName: file.name, mimeType: file.type, base64: await fileAsDataUrl(file) };
-    await request(`${imageApiBase()}/${encodeURIComponent(id)}`, { method: "POST", body: JSON.stringify(payload) });
-    await loadImageWorkspace(state.imageWorkspace.candidateId);
+    await request(target, { method: "POST", body: JSON.stringify(payload) });
+    if (selection !== layoutCheck) return;
+    await loadImageWorkspace(candidateId);
+    if (selection !== layoutCheck) return;
     toast(`${id} 已保存到本地，点击「上传 CDN」才会同步到图床`);
   } catch (error) {
     if (status?.isConnected) status.textContent = "本地待上传";
@@ -488,10 +527,15 @@ async function uploadImageAsset(id) {
   const card = imageSlot(id);
   if (!card) return;
   const status = card.querySelector(".image-slot-status");
+  if (!state.imageWorkspace) return;
+  const selection = layoutCheck;
+  const { candidateId } = state.imageWorkspace;
   if (status) status.textContent = "正在上传 CDN…";
   try {
     await request(`${imageApiBase()}/${encodeURIComponent(id)}/cdn`, { method: "POST", body: "{}" });
-    await loadImageWorkspace(state.imageWorkspace.candidateId);
+    if (selection !== layoutCheck) return;
+    await loadImageWorkspace(candidateId);
+    if (selection !== layoutCheck) return;
     toast(`${id} 已上传 CDN`);
   } catch (error) {
     if (status?.isConnected) status.textContent = "本地待上传";
@@ -534,12 +578,15 @@ async function copyTypesetHtml() {
 }
 
 async function exportTypesetDocx() {
+  const selection = layoutCheck;
   const frame = document.getElementById("proof-frame");
   if (!frame || frame.hidden || !frame.src || frame.src === "about:blank") throw new Error("请先生成排版 HTML");
   if (!window.docx?.Document || !window.docx?.Packer) throw new Error("DOCX 导出组件未加载，请刷新页面重试");
   const response = await fetch(frame.src, { credentials: "same-origin", cache: "no-store" });
   if (!response.ok) throw new Error(`读取排版 HTML 失败：HTTP ${response.status}`);
-  const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
+  const html = await response.text();
+  if (selection !== layoutCheck || state.productionPreview?.batch.id !== state.activeBatchId) throw new Error("当前文章已切换，请重新导出");
+  const parsed = new DOMParser().parseFromString(html, "text/html");
   parsed.querySelectorAll("script,style,nav,header,footer").forEach((node) => node.remove());
   const source = parsed.body;
   const { Document, Paragraph, ImageRun, HeadingLevel, Packer } = window.docx;
@@ -590,6 +637,7 @@ async function exportTypesetDocx() {
     paragraphs.push(new Paragraph({ text, ...(level ? { heading: level } : {}), ...(node.tagName === "LI" ? { bullet: { level: 0 } } : {}), ...(node.tagName === "BLOCKQUOTE" ? { indent: { left: 360 } } : {}) }));
   }
   if (!paragraphs.length) throw new Error("排版 HTML 中没有可导出的正文内容");
+  if (selection !== layoutCheck) throw new Error("当前文章已切换，请重新导出");
   const title = parsed.querySelector("h1")?.innerText?.trim() || document.getElementById("typeset-candidate")?.selectedOptions?.[0]?.textContent?.split("·").slice(1).join("·").trim() || "文章";
   const doc = new Document({ sections: [{ children: [new Paragraph({ text: title, heading: HeadingLevel.TITLE }), ...paragraphs] }] });
   const blob = await Packer.toBlob(doc);

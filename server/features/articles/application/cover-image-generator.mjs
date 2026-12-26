@@ -2,6 +2,7 @@
 // 设计文档：docs/archive/2026-08-07-cover-image-design.md
 import fs from 'node:fs';
 import path from 'node:path';
+import { articleCoverTitle } from '../domain/publication-compliance.mjs';
 import { generateCoverDesignScheme } from './cover-design-scheme.mjs';
 import { getAccountContext } from '../../../platform/application/account-context-service.mjs';
 import { candidateArticleDir, batchArticlesDir } from '../../../platform/core/workspace-paths.mjs';
@@ -30,8 +31,7 @@ export async function runCoverImageJob({ gateway, store, batchId, candidateId, p
   const workdir = daily ? path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily') : candidateArticleDir(workspaceRoot, batch, candidate, store);
   const finalDoc = store.getDocument(batchId, daily ? null : candidate.id, daily ? 'daily-final' : 'final');
   if (!finalDoc) throw new Error(daily ? '缺少早报终稿，请先完成批次早报' : '缺少成稿终稿，请先完成成稿链');
-  // title 字段已统一为正文 H1（成稿链保存时提取），封面直接以它为原题
-  const title = String(finalDoc?.title || candidate?.hotspot_title || '').trim() || (daily ? '批次早报' : '未命名文章');
+  const title = articleCoverTitle(finalDoc) || String(candidate?.hotspot_title || '').trim() || (daily ? '批次早报' : '未命名文章');
   const summary = firstParagraph(finalDoc?.content);
   const now = new Date();
   const brand = `${accountContext?.name || ''} · ${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, '0')}`;

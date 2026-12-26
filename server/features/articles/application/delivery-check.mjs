@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { articleCoverTitle } from '../domain/publication-compliance.mjs';
 import { createHash } from 'node:crypto';
 import { getImageWorkspace, imageManifestFile } from './image-workflow.mjs';
 
@@ -38,7 +39,7 @@ export function checkDelivery({ workdir, document, eligible, failure, contentHas
   const coverTitle = readReport(report).title;
   const coverState = !fs.existsSync(cover) || !fs.statSync(cover).size ? 'missing'
     : !coverTitle || !fs.existsSync(report) || fs.statSync(report).mtimeMs < fs.statSync(cover).mtimeMs ? 'unknown'
-    : coverTitle === document.title ? 'current' : 'changed';
+    : coverTitle === articleCoverTitle(document) ? 'current' : 'changed';
   const version = readReport(path.join(workdir, 'typeset-version.json'));
   const html = digest(path.join(workdir, 'article.ai.html'));
   const layout = !html ? 'missing' : !version.html ? 'unknown'
