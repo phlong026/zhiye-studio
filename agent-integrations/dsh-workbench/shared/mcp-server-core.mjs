@@ -4,7 +4,12 @@ const protocolVersion = '2025-03-26';
 const supportedProtocolVersions = new Set([protocolVersion, '2024-11-05']);
 /** Start the shared stdio MCP transport for Jianzi tool implementations. */
 export function startJianziMcpServer({ executeTool, tools, instructions, input = process.stdin, output = process.stdout }) {
-  const send = (message) => output.write(`${JSON.stringify(message)}\n`);
+  // stdin 断开后只等已入队的响应写完，不让在途工具的长轮询拖住退出。
+  let closing = false;
+  const exitWhenFlushed = (error) => {
+    if (closing && !error && output.writableLength === 0) process.exit(0);
+  };
+  const send = (message) => output.write(`${JSON.stringify(message)}\n`, exitWhenFlushed);
   const result = (id, value) => send({ jsonrpc: '2.0', id, result: value });
   const rpcError = (id, code, message) => send({ jsonrpc: '2.0', id, error: { code, message } });
   const toolResult = (data, isError = false) => {
@@ -59,6 +64,9 @@ export function startJianziMcpServer({ executeTool, tools, instructions, input =
     catch { rpcError(null, -32700, '无法解析 JSON-RPC 请求'); return; }
     void handle(message).catch((error) => rpcError(message?.id ?? null, -32603, error.message || 'MCP server internal error'));
   });
-  stream.on('close', () => process.exit(0));
+  stream.once('close', () => {
+    closing = true;
+    exitWhenFlushed();
+  });
   return stream;
 }
