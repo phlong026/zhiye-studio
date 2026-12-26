@@ -84,46 +84,22 @@ async function execute(run, args, sleep, options) {
   }
 }
 
-async function uploadImage(run, blockId, media, sleep) {
-  if (!media || !['jpg', 'png', 'gif', 'webp', 'avif'].includes(media.ext) || typeof media.data !== 'string')
-    return null;
+async function uploadMedia(run, { kind, blockId, name }, media, sleep) {
+  const video = kind === 'video';
+  if (!media || typeof media.data !== 'string') return null;
+  if (video ? media.ext !== 'mp4' : !['jpg', 'png', 'gif', 'webp', 'avif'].includes(media.ext)) return null;
+  const file = video ? 'video.mp4' : 'image.' + media.ext;
+  const fileName = video ? videoName(name) : file;
+  if (!fileName) return null;
   const bytes = Buffer.from(media.data, 'base64');
-  if (!bytes.length || bytes.length > mediaLimit) return null;
-  const cwd = await mkdtemp(join(tmpdir(), 'zhiye-photo-'));
+  if (!bytes.length || bytes.length > mediaLimit || (video && !mp4(bytes))) return null;
+  const cwd = await mkdtemp(join(tmpdir(), video ? 'zhiye-video-' : 'zhiye-photo-'));
   try {
-    const file = 'image.' + media.ext;
     await writeFile(join(cwd, file), bytes, { mode: 0o600 });
     const args = api('POST', uploadPath, {
-      file_name: file,
+      file_name: fileName,
       parent_node: blockId,
-      parent_type: 'docx_image',
-      size: bytes.length,
-    });
-    args.push('--file', file);
-    const result = await execute(run, args, sleep, { cwd });
-    const token = result?.file_token;
-    return validIdentifier(token) ? token : null;
-  } catch (error) {
-    if (error instanceof SaveError && error.code !== undefined && !error.settings) return null;
-    throw error;
-  } finally {
-    await rm(cwd, { recursive: true, force: true });
-  }
-}
-
-async function uploadVideo(run, blockId, name, media, sleep) {
-  const safeName = videoName(name);
-  if (!safeName || !media || media.ext !== 'mp4' || typeof media.data !== 'string') return null;
-  const bytes = Buffer.from(media.data, 'base64');
-  if (!bytes.length || bytes.length > mediaLimit || !mp4(bytes)) return null;
-  const cwd = await mkdtemp(join(tmpdir(), 'zhiye-video-'));
-  try {
-    const file = 'video.mp4';
-    await writeFile(join(cwd, file), bytes, { mode: 0o600 });
-    const args = api('POST', uploadPath, {
-      file_name: safeName,
-      parent_node: blockId,
-      parent_type: 'docx_file',
+      parent_type: video ? 'docx_file' : 'docx_image',
       size: bytes.length,
     });
     args.push('--file', file);
@@ -147,6 +123,7 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
   const expected = feishuDocument(note, new Date(now()));
   expected.previousUrl = request.previousUrl;
   const { title, blocks, images, videos = [], header = 0 } = expected;
+  const videoSlotByIndex = new Map((expected.videoSlots || []).map((slot) => [slot.index, slot]));
   const call = (args) => execute(run, args, sleep);
   if (access && (!access.canList || !access.owner)) {
     throw Object.assign(new SaveError('请重新登录飞书，授权读取文件夹以避免重复保存。'), { settings: true });
@@ -155,14 +132,13 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
   let matchingExpected = expected;
   let matches = [];
   if (access) {
-    const slots = new Map((expected.videoSlots || []).map((slot) => [slot.index, slot]));
-    if (slots.size > videos.length) {
+    if (videoSlotByIndex.size > videos.length) {
       matchingExpected = {
         ...expected,
         blocks: expected.blocks.map((block, index) =>
-          slots.has(index) ? { block_type: 23, file: { token: '' } } : block
+          videoSlotByIndex.has(index) ? { block_type: 23, file: { token: '' } } : block
         ),
-        videos: [...slots.values()],
+        videos: [...videoSlotByIndex.values()],
       };
     }
     matches = await matchingNotes(call, folder, access.owner, matchingExpected);
@@ -244,14 +220,15 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
         },
       ]),
     ]);
-    const videoSlotByIndex = new Map((expected.videoSlots || []).map((slot) => [slot.index, slot]));
+    const imageSources = new Map(images.map(({ index, src }) => [index, src]));
+    const imageFallback = (index) => feishuImageLink(imageSources.get(index) || '');
     const videoByIndex = new Map(videos.map((video) => [video.index, video]));
     for (const placeholder of placeholders.values()) {
       if (placeholder.fallbackBlock) continue;
       placeholder.fallbackBlock =
         placeholder.kind === 'video'
           ? feishuVideoLink(expected.url, videoSlotByIndex.get(placeholder.index)?.videoIndex || 1)
-          : feishuImageLink(images.find((image) => image.index === placeholder.index)?.src || '');
+          : imageFallback(placeholder.index);
     }
     const fallbacks = (previous?.fallbacks || []).map((fallback) => ({
       ...fallback,
@@ -312,7 +289,7 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
                 expected.url,
                 videoSlotByIndex.get(fallback.index)?.videoIndex || fallback.videoIndex || 1
               )
-            : feishuImageLink(images.find((image) => image.index === fallback.index)?.src || ''),
+            : imageFallback(fallback.index),
         });
       } catch (error) {
         if (error instanceof SaveError && error.settings) throw error;
@@ -346,7 +323,7 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
             blockId,
             token: '',
             position: index,
-            fallbackBlock: feishuImageLink(images.find((image) => image.index === index)?.src || ''),
+            fallbackBlock: imageFallback(index),
           });
         } else if (batch[i].block_type === 23) {
           const parsed = filePlaceholder(result.children[i]);
@@ -382,10 +359,8 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
     if (videos.some((video) => !placeholders.has(video.index) && !unavailable.has(video.index)))
       throw new Error('正文中的视频位置不完整');
 
-    const failed = [],
-      uploadedImages = new Map(),
-      uploadedVideos = new Map(),
-      activeImages = new Set();
+    const failed = new Map();
+    const uploaded = new Map();
     for (const slot of expected.videoSlots || []) {
       if (videoByIndex.has(slot.index)) continue;
       const placeholder = placeholders.get(slot.index);
@@ -395,61 +370,68 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
         warning = warning || '部分视频没有可用 MP4，已保留原帖链接。';
         continue;
       }
-      failed.push({
+      failed.set(slot.index, {
         kind: 'video',
-        index: slot.index,
-        name: slot.name,
-        videoIndex: slot.videoIndex,
         placeholder,
         fallbackBlock: feishuVideoLink(expected.url, slot.videoIndex),
       });
     }
-    const pendingImages = images
-      .map((image) => ({ ...image, placeholder: placeholders.get(image.index) }))
-      .filter((image) => image.placeholder && !image.placeholder.token);
-    let completedImages = images.filter((image) => placeholders.get(image.index)?.token).length,
-      imageFatal = null;
-    function recordImage(image, token) {
-      completedImages++;
-      if (token) uploadedImages.set(image.index, token);
-      else failed.push({ kind: 'image', ...image, fallbackBlock: image.placeholder.fallbackBlock });
-      report({ url, message: '正在上传飞书 ' + completedImages + ' / ' + images.length + '…' });
-    }
-    for (const image of pendingImages) {
-      while (activeImages.size >= 3) await Promise.race(activeImages);
-      if (imageFatal) break;
-      const ordinal = images.findIndex((candidate) => candidate.index === image.index);
-      report({ url, message: '正在读取原图 ' + (ordinal + 1) + ' / ' + images.length + '…' });
-      let media;
-      try {
-        // Native messaging is a single ordered stream. Keep reads serialized
-        // while already-received originals upload concurrently.
-        media = await readImage(ordinal);
-      } catch (error) {
-        imageFatal = error;
-        break;
-      }
-      if (!media) {
-        recordImage(image, null);
-        continue;
-      }
-      const task = uploadImage(run, image.placeholder.blockId, media, sleep)
-        .then((token) => recordImage(image, token))
-        .catch((error) => {
-          imageFatal = error;
-        })
-        .finally(() => activeImages.delete(task));
-      activeImages.add(task);
-    }
-    await Promise.allSettled(activeImages);
-    if (imageFatal) throw imageFatal;
 
-    if (uploadedImages.size) {
-      const ready = images.filter((image) => uploadedImages.has(image.index));
+    async function uploadAndBind(kind, items) {
+      const video = kind === 'video';
+      const limit = video ? 2 : 3;
+      const targetKey = video ? 'uploadId' : 'blockId';
+      const replaceKey = video ? 'replace_file' : 'replace_image';
+      const readLabel = video ? '正在读取视频 ' : '正在读取原图 ';
+      const uploadLabel = video ? '正在上传飞书视频 ' : '正在上传飞书 ';
+      const active = new Set();
+      let completed = 0;
+      let fatal = null;
+      for (const { index } of items) {
+        if (placeholders.get(index)?.token) completed++;
+      }
+      function record(placeholder, token) {
+        completed++;
+        if (token) uploaded.set(placeholder.index, token);
+        else failed.set(placeholder.index, { kind, placeholder, fallbackBlock: placeholder.fallbackBlock });
+        report({ url, message: uploadLabel + completed + ' / ' + items.length + '…' });
+      }
+      // Native messaging is a single ordered stream. Keep the original ordinal
+      // even when resuming a note, and overlap only the uploads.
+      for (const [ordinal, { index, name }] of items.entries()) {
+        const placeholder = placeholders.get(index);
+        if (!placeholder || placeholder.token) continue;
+        while (active.size >= limit) await Promise.race(active);
+        if (fatal) break;
+        report({ url, message: readLabel + (ordinal + 1) + ' / ' + items.length + '…' });
+        let media;
+        try {
+          media = video ? await readImage(ordinal, 'video') : await readImage(ordinal);
+        } catch (error) {
+          fatal = error;
+          break;
+        }
+        if (!media) {
+          record(placeholder, null);
+          continue;
+        }
+        const task = uploadMedia(run, { kind, blockId: placeholder[targetKey], name }, media, sleep)
+          .then((token) => record(placeholder, token))
+          .catch((error) => {
+            fatal = error;
+          })
+          .finally(() => active.delete(task));
+        active.add(task);
+      }
+      await Promise.allSettled(active);
+      if (fatal) throw fatal;
+
+      // Bind in document order, independent of the order uploads completed.
+      const ready = items.filter(({ index }) => uploaded.has(index));
       for (let start = 0; start < ready.length; start += 20) {
-        const requests = ready.slice(start, start + 20).map((image) => ({
-          block_id: placeholders.get(image.index).blockId,
-          replace_image: { token: uploadedImages.get(image.index) },
+        const requests = ready.slice(start, start + 20).map(({ index }) => ({
+          block_id: placeholders.get(index)[targetKey],
+          [replaceKey]: { token: uploaded.get(index) },
         }));
         await pace(1);
         await call(
@@ -462,74 +444,14 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
         );
       }
     }
+    await uploadAndBind('image', images);
+    await uploadAndBind('video', videos);
 
-    const pendingVideos = videos
-      .map((video) => ({ ...video, placeholder: placeholders.get(video.index) }))
-      .filter((video) => video.placeholder && !video.placeholder.token);
-    const activeVideos = new Set();
-    let completedVideos = videos.filter((video) => placeholders.get(video.index)?.token).length,
-      videoFatal = null;
-    function recordVideo(video, token) {
-      completedVideos++;
-      if (token) uploadedVideos.set(video.index, token);
-      else failed.push({ kind: 'video', ...video, fallbackBlock: video.placeholder.fallbackBlock });
-      report({ url, message: '正在上传飞书视频 ' + completedVideos + ' / ' + videos.length + '…' });
-    }
-    for (const video of pendingVideos) {
-      while (activeVideos.size >= 2) await Promise.race(activeVideos);
-      if (videoFatal) break;
-      const ordinal = videos.findIndex((candidate) => candidate.index === video.index);
-      report({ url, message: '正在读取视频 ' + (ordinal + 1) + ' / ' + videos.length + '…' });
-      let media;
-      try {
-        media = await readImage(ordinal, 'video');
-      } catch (error) {
-        videoFatal = error;
-        break;
-      }
-      if (!media) {
-        recordVideo(video, null);
-        continue;
-      }
-      const task = uploadVideo(run, video.placeholder.uploadId, video.name, media, sleep)
-        .then((token) => recordVideo(video, token))
-        .catch((error) => {
-          videoFatal = error;
-        })
-        .finally(() => activeVideos.delete(task));
-      activeVideos.add(task);
-    }
-    await Promise.allSettled(activeVideos);
-    if (videoFatal) throw videoFatal;
-
-    if (uploadedVideos.size) {
-      const ready = videos.filter((video) => uploadedVideos.has(video.index));
-      for (let start = 0; start < ready.length; start += 20) {
-        const requests = ready.slice(start, start + 20).map((video) => ({
-          block_id: placeholders.get(video.index).uploadId,
-          replace_file: { token: uploadedVideos.get(video.index) },
-        }));
-        await pace(1);
-        await call(
-          api(
-            'PATCH',
-            docPath + '/' + id + '/blocks/batch_update',
-            { requests },
-            { client_token: randomUUID() }
-          )
-        );
-      }
-    }
-
-    const failedIndexes = new Set(failed.map((image) => image.index));
-    for (const entry of failed) {
-      markMissing(entry.kind, entry.index);
-      if (entry.kind === 'video')
-        warning = warning || '部分视频未能转存，已保留原帖链接。';
-      else if (entry.placeholder.extraIndex !== undefined)
-        warning =
-          warning ||
-          '部分原图仍未上传成功，已保留原图链接。';
+    for (const [index, { kind, placeholder }] of failed) {
+      markMissing(kind, index);
+      if (kind === 'video') warning = warning || '部分视频未能转存，已保留原帖链接。';
+      else if (placeholder.extraIndex !== undefined)
+        warning = warning || '部分原图仍未上传成功，已保留原图链接。';
     }
     // Mutate from the end so saved positions of lower blocks stay valid until
     // they are handled. Remove pairs left by an earlier failed cleanup, and
@@ -537,9 +459,9 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
     const actions = [];
     for (const placeholder of placeholders.values()) {
       if (placeholder.extraIndex !== undefined) {
-        if (placeholder.token || uploadedImages.has(placeholder.index) || uploadedVideos.has(placeholder.index))
+        if (placeholder.token || uploaded.has(placeholder.index))
           actions.push({ kind: 'remove', placeholder });
-      } else if (failedIndexes.has(placeholder.index)) {
+      } else if (failed.has(placeholder.index)) {
         actions.push({ kind: 'convert', placeholder });
       }
     }
@@ -560,7 +482,7 @@ export async function saveNote(request, run, readImage, report, sleep = wait, ac
           docPath + '/' + id + '/blocks/' + id + '/children',
           {
             index: placeholder.position + 1,
-            children: [failed.find((entry) => entry.index === placeholder.index).fallbackBlock],
+            children: [failed.get(placeholder.index).fallbackBlock],
           },
           { client_token: randomUUID(), document_revision_id: -1 }
         );

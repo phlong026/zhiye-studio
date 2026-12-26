@@ -573,6 +573,87 @@ test('本机助手请求视频时只下载最高清晰度原 MP4 并回传原始
   assert.equal(result.kind, 'done');
 });
 
+const mediaCases = [
+  [{ type: 'image', src: 'https://pbs.twimg.com/media/file.jpg?name=orig' }, 'jpg', [255, 216, 255], 24577],
+  [
+    { type: 'video', options: [{ url: 'https://video.twimg.com/vid/test.mp4' }] },
+    'mp4',
+    [0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109],
+    24578,
+  ],
+];
+
+async function transferredMedia(block) {
+  const { assistant } = await import('../x-notes/feishu.js');
+  const task = assistant({ kind: 'save', note: { blocks: [block] } });
+  const port = connected.pop();
+  let reply;
+  port.postMessage = (message) => {
+    reply = message;
+    port.onMessage.fire({ kind: 'done', url: documentUrl });
+  };
+  port.onMessage.fire({ kind: block.type, index: 0 });
+  assert.equal((await task).kind, 'done');
+  assert.equal(reply.kind, block.type === 'image' ? 'photo' : 'video');
+  return reply.media;
+}
+
+test('原生 Base64 和旧版分块编码都完整传输跨分块的图片和视频字节及尾部填充', async (t) => {
+  const original = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'toBase64');
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+    if (original) Object.defineProperty(Uint8Array.prototype, 'toBase64', original);
+    else delete Uint8Array.prototype.toBase64;
+  });
+  const calls = [];
+  function toBase64() {
+    calls.push(this.length);
+    return original ? original.value.call(this) : Buffer.from(this).toString('base64');
+  }
+  for (const method of [toBase64, undefined]) {
+    Object.defineProperty(Uint8Array.prototype, 'toBase64', { value: method, configurable: true });
+    for (const [block, ext, header, length] of mediaCases) {
+      const bytes = Buffer.alloc(length, 251);
+      bytes.set(header);
+      globalThis.fetch = async () => new Response(bytes);
+      assert.deepEqual(await transferredMedia(block), { ext, data: bytes.toString('base64') });
+    }
+  }
+  assert.deepEqual(calls, [24577, 24578]);
+});
+
+test('没有 Content-Length 时按流累计，恰好 20 MiB 的原图和视频完整回传，多一字节则拒绝', async (t) => {
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = previousFetch;
+  });
+  const bytes = Buffer.alloc(20 * 1024 * 1024);
+  bytes[bytes.length - 1] = 253;
+  for (const [block, ext, header] of mediaCases) {
+    bytes.set(header);
+    for (const overflow of [false, true]) {
+      globalThis.fetch = async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(bytes.subarray(0, 7));
+              controller.enqueue(bytes.subarray(7));
+              if (overflow) controller.enqueue(Uint8Array.of(1));
+              controller.close();
+            },
+          })
+        );
+      const media = await transferredMedia(block);
+      if (overflow) assert(media === null, '超限媒体不得传输到本机助手');
+      else {
+        assert.equal(media.ext, ext);
+        assert(Buffer.from(media.data, 'base64').equals(bytes));
+      }
+    }
+  }
+});
+
 test('超过 20 MB 的 X 视频不会进入本机传输并原位回退原帖', async (t) => {
   const { assistant } = await import('../x-notes/feishu.js');
   const previousFetch = globalThis.fetch;

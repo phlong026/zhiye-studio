@@ -6,6 +6,7 @@ export const jobKey = (config, note) => 'feishu:' + config.account + ':' + confi
 export const docLink = (url) => (/^https:\/\/www\.feishu\.cn\/docx\/[A-Za-z0-9]+$/.test(url) ? url : '');
 
 function encode(bytes) {
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
   let encoded = '';
   // All but the final chunk must be a multiple of 3 to avoid Base64 padding.
   for (let i = 0; i < bytes.length; i += 24576) {

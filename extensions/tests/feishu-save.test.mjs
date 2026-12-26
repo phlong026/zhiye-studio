@@ -632,6 +632,108 @@ for (const [count, batches] of [
   });
 }
 
+test('混合图文视频跨正文和绑定批次，按各自序号读取，部分失败仍按原位置绑定和回退', async () => {
+  const indexes = Array.from({ length: 22 }, (_, i) => i);
+  const blocks = indexes.flatMap((i) => [
+    p('段落' + i),
+    { ...image, src: 'https://pbs.twimg.com/media/photo' + i + '.jpg' },
+    mp4Note.blocks[1],
+  ]);
+  const videoBytes = indexes.map((i) => Buffer.concat([mp4, Buffer.of(i)]));
+  const reads = [];
+  const paths = [];
+  const waiting = [];
+  let activeVideos = 0;
+  let peakVideos = 0;
+  const fixture = simulatedRun({
+    async upload(args, options) {
+      const { parent_node, parent_type } = payload(args);
+      const file = option(args, '--file');
+      const path = join(options.cwd, file);
+      paths.push(path);
+      if (parent_type === 'docx_file') {
+        assert.equal(file, 'video.mp4');
+        const index = (Number(parent_node.slice('fileInner'.length)) - 6) / 3;
+        assert.deepEqual(await readFile(path), videoBytes[index]);
+        peakVideos = Math.max(peakVideos, ++activeVideos);
+        // Release pairs in reverse order without relying on filesystem or timer speed.
+        await new Promise((resolve) => {
+          waiting.push(resolve);
+          if (waiting.length === 2) {
+            waiting.pop()();
+            waiting.pop()();
+          }
+        });
+        activeVideos--;
+        if (parent_node === 'fileInner66') return { code: 500 };
+      }
+      return { code: 0, data: { file_token: 'tok-' + parent_node } };
+    },
+  });
+  const clock = virtualClock();
+  const result = await saveNote(
+    { folder, note: { ...note, blocks } },
+    fixture.run,
+    async (...args) => {
+      reads.push(args);
+      const [index, kind] = args;
+      if (kind === 'video') return { ext: 'mp4', data: videoBytes[index].toString('base64') };
+      return index === 2 ? null : { ext: 'jpg', data: jpg64 };
+    },
+    () => {},
+    clock.sleep,
+    undefined,
+    clock.now
+  );
+  assert.equal(result.missing, 2);
+  assert.match(result.warning, /视频/);
+  assert.deepEqual(reads, [...indexes.map((i) => [i]), ...indexes.map((i) => [i, 'video'])]);
+  assert.equal(peakVideos, 2);
+  const writes = fixture.calls.filter((args) => args[2].endsWith('/children')).map(payload);
+  assert.deepEqual(writes.map((body) => [body.index, body.children.length]), [[-1, 50], [-1, 20], [67, 1], [12, 1]]);
+  assert.match(JSON.stringify(writes[2].children), /视频 21.*原帖/);
+  assert.match(JSON.stringify(writes[3].children), /photo2\.jpg/);
+  assert.deepEqual(fixture.calls.filter((args) => args[1] === 'DELETE').map(payload), [
+    { start_index: 66, end_index: 67 },
+    { start_index: 11, end_index: 12 },
+  ]);
+  const binds = fixture.calls.filter((args) => args[1] === 'PATCH');
+  assert.equal(new Set(binds.map((args) => JSON.parse(option(args, '--params')).client_token)).size, 4);
+  assert.deepEqual(binds.map((args) => payload(args).requests.length), [20, 1, 20, 1]);
+  assert.deepEqual(binds.flatMap((args) => payload(args).requests), [
+    ...indexes.filter((i) => i !== 2).map((i) => {
+      const block_id = 'block' + (5 + 3 * i);
+      return { block_id, replace_image: { token: 'tok-' + block_id } };
+    }),
+    ...indexes.filter((i) => i !== 20).map((i) => {
+      const block_id = 'fileInner' + (6 + 3 * i);
+      return { block_id, replace_file: { token: 'tok-' + block_id } };
+    }),
+  ]);
+  assert.equal(paths.length, 43);
+  await Promise.all(paths.map((path) => assert.rejects(readFile(path), { code: 'ENOENT' })));
+});
+
+test('绑定丢失响应不重复写入，不转存下一类素材，保留文档链接待核对', async () => {
+  const fixture = simulatedRun({ bind: () => ({ ok: false }) });
+  const reads = [];
+  await assert.rejects(
+    saveNote(
+      { folder, note: { ...note, blocks: [image, mp4Note.blocks[1]] } },
+      fixture.run,
+      async (...args) => {
+        reads.push(args);
+        return { data: jpg64, ext: 'jpg' };
+      },
+      () => {},
+      noWait
+    ),
+    { url: 'https://www.feishu.cn/docx/Doc98765432', message: /不完整/ }
+  );
+  assert.deepEqual(reads, [[0]]);
+  assert.deepEqual(fixture.calls.map((args) => args[1]), ['POST', 'POST', 'POST', 'PATCH']);
+});
+
 test('校验失败不写入，正文意外失败带已创建链接，屏蔽外部错误原文', async () => {
   const fail = async () => {
     assert.fail('不能调用');
