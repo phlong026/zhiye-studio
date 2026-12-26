@@ -76,7 +76,11 @@ export function loadSkillBundle({ workspaceRoot, skillName }) {
       .sort();
     const referenceFiles = collectMarkdown(path.join(skillDir, 'references'));
     const parts = [`## SKILL: ${skillName}\n\n${skill.content}`];
-    for (const filePath of [...rootFiles, ...referenceFiles]) parts.push(`## REFERENCE: ${path.relative(skillDir, filePath)}\n\n${fs.readFileSync(filePath, 'utf8')}`);
+    for (const filePath of [...rootFiles, ...referenceFiles]) {
+      // 提示词引用名沿用既有的反斜杠约定，文件清单和读取仍使用本机路径。
+      const referenceName = path.relative(skillDir, filePath).replaceAll('/', '\\');
+      parts.push(`## REFERENCE: ${referenceName}\n\n${fs.readFileSync(filePath, 'utf8')}`);
+    }
     const builtInPrompt = parts.join('\n\n---\n\n');
     const activeConfig = readActiveSkillConfig(workspaceRoot, skillName);
     const configuredPrompt=activeConfig?.prompt?.trim() ? `${builtInPrompt}\n\n---\n\n## CONFIGURED OVERLAY\n\n${activeConfig.prompt.trim()}` : builtInPrompt;

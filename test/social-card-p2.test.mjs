@@ -35,11 +35,18 @@ test('图文生成任务结束后按故事板门禁恢复生成按钮',()=>{
 test('项目图文技能加载完整文案、标题、设计与布局契约', () => {
   const bundle = loadSkillBundle({ workspaceRoot:root, skillName:'xiaohongshu-article-generator' });
   assert.equal(bundle.fallback, false);
-  for (const name of ['SKILL.md','COPY_GUIDE.md','TITLE_GUIDE.md','DESIGN_SYSTEM.md','references\\layout-contract.md']) {
+  for (const name of ['SKILL.md','COPY_GUIDE.md','TITLE_GUIDE.md','DESIGN_SYSTEM.md',path.join('references','layout-contract.md')]) {
     assert.ok(bundle.files.some((file) => file.endsWith(name)), `missing ${name}`);
   }
   assert.match(bundle.prompt, /布局审计/);
   assert.match(bundle.prompt, /375/);
+});
+
+test('技能清单保留可读取的本机路径，提示词使用统一的引用名', () => {
+  const bundle = loadSkillBundle({ workspaceRoot:root, skillName:'xiaohongshu-article-generator' });
+  const reference = path.join(root, 'skills', bundle.skillName, 'references', 'layout-contract.md');
+  assert.ok(bundle.files.includes(reference));
+  assert.ok(bundle.prompt.includes('## REFERENCE: references\\layout-contract.md\n\n' + fs.readFileSync(reference, 'utf8')));
 });
 
 test('生成交付技能按阶段和内容类型选择 reference',()=>{
