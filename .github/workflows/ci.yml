@@ -22,13 +22,46 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
 
+      - name: 在知页首次发布前核验上游最近的发布标签
+        if: github.repository == 'phlong026/zhiye-studio'
+        shell: bash
+        run: |
+          if ! git tag --list | grep -Eq '^[0-9]+[.][0-9]+[.][0-9]+$'; then
+            git fetch --no-tags https://github.com/shiker1996/jianzi-editroom.git refs/tags/2.0.3:refs/tags/2.0.3
+            test "$(git rev-parse '2.0.3^{commit}')" = c4aa102e76a43f62182a25d3374118fa13a640a2
+            git merge-base --is-ancestor 2.0.3 HEAD
+          fi
+
       - name: 校验下一个开发版本
         run: node scripts/release/check-next-development-version.mjs
+
+  zhiye:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: 校验历史候选与回归测试映射
+        run: node scripts/quality/history-regressions.mjs
+      - name: 安装现有扩展测试依赖并核对音视频工具
+        run: |
+          npm --prefix extensions/tests install --ignore-scripts --no-audit --no-fund
+          if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi
+          ffmpeg -version
+          ffprobe -version
+      - name: 运行知页工作台、浏览器扩展和 Mac 助手回归
+        run: npm run test:zhiye
 
   desktop-installer:
     runs-on: windows-latest

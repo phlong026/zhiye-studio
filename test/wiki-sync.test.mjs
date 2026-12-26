@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { applyWikiContent, buildWiki } from '../scripts/wiki/sync-wiki.mjs';
+import { applyWikiContent, buildWiki, TOP_LEVEL_DOCS } from '../scripts/wiki/sync-wiki.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repo = 'shiker1996/jianzi-editroom';
@@ -31,7 +31,13 @@ test('Wiki 构建器生成页面、索引、资源并重写相对链接', () => 
   const out = tempDir('jianzi-wiki-build-');
   try {
     const result = buildWiki({ repoRoot: root, outDir: out, repo });
-    assert.equal(result.pages, 43);
+    const names = fs.readdirSync(path.join(root, 'docs', 'workflows'))
+      .filter(name => name.endsWith('.md') && name !== 'TEMPLATE.md');
+    const added = ['creator-studio.md', 'x-notes.md'];
+    const original = [...TOP_LEVEL_DOCS, ...names.filter(name => !added.includes(name))];
+    assert.equal(original.length, 43);
+    assert.equal(result.pages, original.length + added.length);
+    for (const name of [...original, ...added]) assert.ok(result.manifest.files.includes(name), name);
     assert.ok(result.files >= 60);
     for (const name of ['Home.md', 'Workflows.md', '_Sidebar.md', '_Footer.md', 'architecture.md']) {
       assert.ok(fs.existsSync(path.join(out, name)), name);
@@ -51,6 +57,7 @@ test('Wiki 构建器生成页面、索引、资源并重写相对链接', () => 
     assert.match(guard, /<img src="user-guide-banner\.svg"/);
 
     const workflows = fs.readFileSync(path.join(out, 'Workflows.md'), 'utf8');
+    for (const name of names) assert.ok(workflows.includes('](' + name.slice(0, -3) + ')'), name);
     assert.match(workflows, /\| \[evidence-readiness\]\(evidence-readiness\) \| 雷达统一证据补证当前流程契约 \|/);
     assert.doesNotMatch(workflows, /TEMPLATE/);
 
