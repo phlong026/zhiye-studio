@@ -79,11 +79,15 @@ export function deleteBatchPermanently(workspaceRoot, store, batchId) {
   // Some historical drafts were saved before artifact registration. Keep the
   // path of any retained document in the same audit table as normal files so
   // deleting the batch detaches it instead of allowing the next scan to claim it.
-  const retained = directories.filter(entry => entry.skipped).map(entry => path.resolve(entry.dir) + path.sep);
-  if (retained.length) {
+  // A current ID directory can coexist with an older date directory. Look
+  // at the recorded document path even if its article track no longer exists.
+  if (store.sharesBatchDate(batch, { includeBreaking: true })) {
+    const articleRoot = path.resolve(workspaceRoot, 'articles');
     for (const doc of store.listDocuments(batchId)) {
-      if (!doc.file_path || !retained.some(prefix => path.resolve(doc.file_path).startsWith(prefix))) continue;
+      if (!doc.file_path) continue;
       const file = path.resolve(doc.file_path);
+      const [name] = path.relative(articleRoot, file).split(path.sep);
+      if (name !== batch.batch_date && name.replace(/-[cs][0-9]+$/i, '') !== batch.batch_date) continue;
       if (store.getArtifactByPath(file) || !fs.existsSync(file)) continue;
       const stat = fs.lstatSync(file);
       if (stat.isFile()) store.upsertArtifact({ batchId, candidateId: doc.candidate_row_id, kind: '历史文稿',
