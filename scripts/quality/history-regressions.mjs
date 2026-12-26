@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { globSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { run } from 'node:test';
 import { parseArgs } from 'node:util';
@@ -27,6 +27,16 @@ function history(...paths) {
     title: line.slice(41),
   }));
 }
+
+// 151e09a8：本机构建还能读到被忽略的模块，干净检出时则会缺失。
+const articles = 'server/features/articles';
+const tracked = new Set(execFileSync('git', ['ls-files', '-z', '--', articles], {
+  cwd: root, encoding: 'utf8', timeout: 30_000,
+}).split('\0'));
+for (const file of globSync(articles + '/**/*.mjs', { cwd: root })) {
+  assert(tracked.has(file.split(path.sep).join('/')), '文章模块未被 Git 跟踪 ' + file);
+}
+assert(tracked.has(articles + '/application/article-pipeline.mjs'), '文章流水线未登记');
 
 const commits = history();
 const zhiye = new Set(history('creator', 'extensions').map(({ hash }) => hash));
