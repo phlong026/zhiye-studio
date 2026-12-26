@@ -13,6 +13,13 @@ import { compareExternalTypesetDesignToMeasurements, validateExternalTypesetDesi
 import { checkDelivery, deliveryInputs, recordDelivery } from '../../../features/articles/application/delivery-check.mjs';
 import { evaluateTypesetEligibility, normalizeDocumentSaveState } from '../../../features/articles/application/typeset-eligibility.mjs';
 
+// Older indexed drafts sometimes have no candidate ID. Never infer ownership
+// from digits in the path: multiple candidates can share the very same date.
+function conflictingArtifact(artifact, batchId, candidateId) {
+  return artifact && (artifact.batch_id !== batchId ||
+    (artifact.candidate_row_id != null && artifact.candidate_row_id !== candidateId));
+}
+
 // capability-call: cap_diagram_mermaid_render, cap_diagram_echarts_render
 
 export async function handleMediaRoutes(context) {
@@ -448,7 +455,28 @@ export async function handleMediaRoutes(context) {
   }
   const documentsMatch = pathname.match(/^\/api\/batches\/([^/]+)\/documents$/);
   if (documentsMatch && request.method === 'GET') {
-    const batchId=decodeURIComponent(documentsMatch[1]); const cId=searchParams.get('candidateId'); const kind=searchParams.get('kind'); if(cId&&kind){var doc=store.getDocument(batchId,cId==='daily'?null:Number(cId),kind);if(!doc&&kind==='draft'){var arts=store.listArtifacts({batchId:batchId});var da=arts.find(function(a){return a.kind==='文章初稿'&&a.file_path&&a.file_path.toLowerCase().includes(cId.toLowerCase());});if(da&&fs.existsSync(da.file_path)){doc={title:da.name,content:fs.readFileSync(da.file_path,'utf-8')};}}return json(response,doc?200:404,doc||{error:'文档不存在'});} return json(response,200,store.listDocuments(batchId));
+    const batchId = decodeURIComponent(documentsMatch[1]);
+    const id = searchParams.get('candidateId');
+    const kind = searchParams.get('kind');
+    if (!id || !kind) return json(response, 200, store.listDocuments(batchId));
+    const daily = id === 'daily';
+    const candidate = daily ? null : store.getCandidate(Number(id));
+    if (!daily && (!candidate || candidate.batch_id !== batchId))
+      return json(response, 404, { error: '候选不存在或不属于该批次' });
+    if (daily && !store.getBatch(batchId)) return json(response, 404, { error: '批次不存在' });
+    const document = store.getDocument(batchId, candidate?.id ?? null, kind);
+    if (document) return json(response, 200, document);
+    if (candidate && kind === 'draft') {
+      const batch = store.getBatch(batchId);
+      if (!batch) return json(response, 404, { error: '批次不存在' });
+      const file = path.join(articleWorkdir(batch, candidate), '04-draft.md');
+      const artifact = store.getArtifactByPath(file);
+      if (conflictingArtifact(artifact, batchId, candidate.id))
+        return json(response, 409, { error: '初稿路径属于另一份文稿，请核对历史记录' });
+      if (artifact?.kind === '文章初稿' && fs.existsSync(file))
+        return json(response, 200, { title: artifact.name, content: fs.readFileSync(file, 'utf8') });
+    }
+    return json(response, 404, { code: 'DOCUMENT_NOT_FOUND', error: '文档不存在' });
   }
   const visualPlanMatch = pathname.match(/^\/api\/batches\/([^/]+)\/visual-plan$/);
   if (visualPlanMatch && request.method === 'POST') {
@@ -530,19 +558,21 @@ export async function handleMediaRoutes(context) {
     if (!batch) return json(response, 404, { error: '批次不存在' });
     const input = await body(request);
     const candidate = input.candidateId ? store.getCandidate(Number(input.candidateId)) : null;
-    if (input.candidateId && !candidate) return json(response, 404, { error: '候选不存在' });
+    if (input.candidateId && (!candidate || candidate.batch_id !== batchId)) return json(response, 404, { error: '候选不存在或不属于该批次' });
     if (!['draft','final','daily-draft','daily-final'].includes(input.kind)) return json(response, 400, { error: '未知文稿类型' });
     const daily=input.kind.startsWith('daily-');
     if(daily&&candidate)return json(response,400,{error:'批次早报不能关联单选题候选'});
     const fileName = input.kind === 'final' ? '09-FINAL.md' : input.kind === 'draft' ? '04-draft.md' : input.kind === 'daily-final' ? '03-FINAL.md' : '02-draft.md';
     const targetDir = candidate ? articleWorkdir(batch, candidate) : daily ? path.join(batchArticlesDir(config.workspaceRoot,batch),'daily') : batchArticlesDir(config.workspaceRoot, batch);
     const filePath = path.join(targetDir, fileName);
+    if (conflictingArtifact(store.getArtifactByPath(filePath), batchId, candidate?.id))
+      return json(response, 409, { error: '文件路径属于另一份文稿，已停止保存' });
     const file = writeUtf8(filePath, String(input.content ?? ''));
     // 普通保存永远不能让终稿获得发布就绪资格；只有重新审核/人工确认可以授予。
     const saveState = normalizeDocumentSaveState(input.kind);
     const document = store.saveDocument({ batchId, candidateId: candidate?.id ?? null, kind: input.kind,
       title: input.title ?? '', content: String(input.content ?? ''), filePath, status: saveState.status, reviewState: saveState.reviewState });
-    store.upsertArtifact({ batchId, kind: input.kind.endsWith('final') ? (daily?'早报终稿':'文章终稿') : (daily?'早报初稿':'文章初稿'), name: fileName, path: filePath, ...file });
+    store.upsertArtifact({ batchId, candidateId: candidate?.id ?? null, kind: input.kind.endsWith('final') ? (daily?'早报终稿':'文章终稿') : (daily?'早报初稿':'文章初稿'), name: fileName, path: filePath, ...file });
     store.updateBatch(batchId, { stage: input.kind.endsWith('final') ? 'review' : 'drafting', status: 'running' });
     return json(response, 200, document);
   }

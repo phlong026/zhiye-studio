@@ -223,7 +223,7 @@ curl.exe -X POST http://127.0.0.1:4317/api/system/backup/restore ^
 → 热点雷达（事件/选题「加入创作记录」、选题篮「建立创作记录」）
 
 ### POST /api/batches/:id/radar-selection
-向尚未开始研判的现有创作记录追加雷达选题：请求体 `{ radarLink, note? }`，规则同 `POST /api/batches/curated`；新 `note` 只去重追加到 `user_creative_intent`，新导入说明只去重追加到 `selection_context`。只接受 `batch_type=regular` 且 `curation_mode=radar` 的草稿或尚无候选的记录；已有其他候选返回 409，突发专题或普通采集创作记录返回 400。重复导入按来源键幂等并跳过已有导入说明块；升级前未拆分的旧备注不冒充纯用户意图。
+向尚未开始研判的现有创作记录追加雷达选题：请求体 `{ radarLink, note? }`，规则同 `POST /api/batches/curated`；新 `note` 只去重追加到 `user_creative_intent`，新导入说明只去重追加到 `selection_context`。只接受 `batch_type=regular` 且 `curation_mode=radar` 的活跃、未完成记录。默认要求无候选，兼容草稿在 `synthesis` 阶段的预置候选，此时全部轨道必须为 `pooled` 且角色为雷达事件、工具图文或事件图文。关闭或轨道不符合条件返回 409，记录不存在返回 404，突发专题或普通采集记录返回 400。准备选题前后均检查状态，创建或追加时，记录、素材、说明与事件关联一并提交或回滚。重复导入按来源键幂等并跳过已有导入说明块；升级前未拆分的旧备注不冒充纯用户意图。
 → 热点雷达（加入创作记录表单选择已有创作记录）
 
 ### POST /api/batches/breaking
@@ -495,11 +495,11 @@ AI 起草（单步）{ provider, instructions, existingDraft }
 ## 文档（编辑器）
 
 ### GET /api/batches/:id/documents
-创作记录全部文档列表，?candidateId=&kind= 时按候选+类型查单篇
+创作记录全部文档列表，指定候选和类型时按当前批次查单篇。候选不属本批返回 404。仅该文稿确实未生成时返回 404 和 `DOCUMENT_NOT_FOUND`。优先读取数据库正文。历史初稿只按该候选工作目录中已登记的 `04-draft.md` 精确回退，文件归属冲突返回 409。
 → 文章编辑器（加载全部 / 加载草稿或终稿）
 
 ### PUT /api/batches/:id/documents
-保存文档 { candidateId, kind, title, content, status }
+保存文档 { candidateId, kind, title, content, status }。写文件前核对候选归属和既有产物归属，跨批次候选返回 404，文件归属冲突返回 409。
 → 文章编辑器（保存按钮）
 
 ### GET /api/documents/:id/review-issues

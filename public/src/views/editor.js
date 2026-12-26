@@ -33,6 +33,8 @@ let editorDirty = false;
 let lastCandidateValue = "";
 let lastDocKind = "draft";
 let currentDocument = null;
+// 新稿还没有文档 ID，加载归属需独立于 currentDocument 和审核请求。
+let documentLoad = null;
 let selectedRevision = null;
 let autoSaveTimer = null;
 let saveSequence = 0;
@@ -105,6 +107,7 @@ function clearAutoSave() {
 }
 
 function markDocumentDirty() {
+  if (!canEditDocument()) return;
   editorDirty=true;
   editGeneration+=1;
   clearAutoSave();
@@ -331,6 +334,8 @@ async function previewVisual(id) {
 }
 
 async function planVisuals() {
+  const target = documentLoad;
+  if (!canEditDocument(target)) return;
   const candidateValue=String(document.getElementById("writing-candidate")?.value||"");
   const daily=candidateValue==="daily";
   const candidateId=Number(candidateValue);
@@ -338,13 +343,16 @@ async function planVisuals() {
   const content=document.getElementById("markdown-editor")?.value||"";
   if(!content.trim())return toast("文章内容为空");
   const provider=document.getElementById("draft-provider")?.value||state.models?.defaultProvider;
-  visualPlan=await request(`/api/batches/${encodeURIComponent(state.activeBatchId)}/visual-plan`,{
+  const result=await request(`/api/batches/${encodeURIComponent(state.activeBatchId)}/visual-plan`,{
     method:"POST",body:JSON.stringify({provider,candidateId:daily?null:candidateId,documentKind:daily?"daily-final":null,content}),
   });
+  if (!canEditDocument(target)) return;
+  visualPlan = result;
   renderVisualPlan();
 }
 
 function insertVisual(id) {
+  if (!canEditDocument()) return;
   const item=visualPlan?.placements?.find((entry)=>entry.id===id);
   const editor=document.getElementById("markdown-editor");
   if(!item||!editor)return;
@@ -684,35 +692,82 @@ function selectedDocKind() {
   return el?.value || "draft";
 }
 
+function setWritingControls(available) {
+  const view=document.getElementById("view-editor");
+  if(!view)return;
+  const selectors=[
+    "#article-title","#save-document","#document-find","#document-history",
+    "#draft-provider","#draft-instructions","#ai-draft","#plan-article-visuals",
+    ".markdown-toolbar button","#markdown-editor","#writing-goal-open"
+  ];
+  view.querySelectorAll(selectors.join(",")).forEach((control)=>{control.disabled=!available;});
+}
+
 function setWritingDeskAvailability(available) {
   const view=document.getElementById("view-editor");
   if(!view)return;
   view.classList.toggle("writing-desk-empty",!available);
-  const selectors=[
-    "#article-title","#save-document","#document-find","#document-history",
-    "#draft-provider","#draft-instructions","#ai-draft",
-    ".markdown-toolbar button","#markdown-editor","#writing-goal-open"
-  ];
-  view.querySelectorAll(selectors.join(",")).forEach((control)=>{control.disabled=!available;});
+  setWritingControls(available);
   view.querySelectorAll('input[name="doc-kind"]').forEach((control)=>{control.disabled=!available;});
   const editor=document.getElementById("markdown-editor");
   if(editor)editor.placeholder=available?"# 标题\n\n从这里开始写作……":"请先从选题总览进入文章创作，并在文章编辑室锁定候选";
 }
 
-async function loadWritingDesk() {
+function beginDocumentLoad() {
+  clearAutoSave();
+  currentDocument = null;
+  selectedRevision = null;
+  reviewIssueRequest += 1;
+  documentLoad = {
+    batchId: state.activeBatchId,
+    candidate: document.getElementById("writing-candidate")?.value,
+    kind: selectedDocKind(),
+    ready: false,
+  };
+  setWritingControls(false);
+  setSaveState("saving", "文稿加载中…");
+  return documentLoad;
+}
+
+function matchesSelection(target) {
+  return target && target === documentLoad && target.batchId === state.activeBatchId
+    && target.candidate === document.getElementById("writing-candidate")?.value
+    && target.kind === selectedDocKind();
+}
+
+function canEditDocument(target = documentLoad) {
+  return matchesSelection(target) && target.ready;
+}
+
+function documentLoadFailed(target, error, retry) {
+  if (!matchesSelection(target)) return;
+  target.retry = retry;
+  setSaveState("error", "文稿加载失败 · 点击重试");
+  toast(`文稿加载失败，已保留当前内容：${error.message}`, "error");
+}
+
+async function loadWritingDesk(requestedCandidate = null) {
+  const target = beginDocumentLoad();
   try{setFocusMode(localStorage.getItem("editor-focus-mode")==="on",{persist:false});}catch{}
   try{setOutlineVisible(localStorage.getItem("editor-outline-visible")!=="off");}catch{}
   setupSynchronizedScrolling();
   await ensureModelOptions();
+  if (!matchesSelection(target)) return;
   const draftProv = document.getElementById("draft-provider");
   if (draftProv && state.models) draftProv.innerHTML = providerOptions(state.models.defaultProvider || state.models.providers.find((p) => p.configured)?.name);
   const batch = state.batches.find((b) => b.id === state.activeBatchId);
-  if (!batch) return;
-  const [candidates, documents, hotspotCandidates] = await Promise.all([
-    request(`/api/batches/${encodeURIComponent(batch.id)}/candidates`),
-    request(`/api/batches/${encodeURIComponent(batch.id)}/documents`),
-    request(`/api/batches/${encodeURIComponent(batch.id)}/candidates?kind=hotspot`),
-  ]);
+  if (!batch) return setSaveState("saved", "等待选择创作记录");
+  let candidates, documents, hotspotCandidates;
+  try {
+    [candidates, documents, hotspotCandidates] = await Promise.all([
+      request(`/api/batches/${encodeURIComponent(batch.id)}/candidates`),
+      request(`/api/batches/${encodeURIComponent(batch.id)}/documents`),
+      request(`/api/batches/${encodeURIComponent(batch.id)}/candidates?kind=hotspot`),
+    ]);
+  } catch (error) {
+    return documentLoadFailed(target, error, () => loadWritingDesk(requestedCandidate));
+  }
+  if (!matchesSelection(target)) return;
   state.documents = documents;
   const documentedCandidateIds = new Set(documents
     .filter((item) => item.candidate_row_id != null && (item.kind === "draft" || item.kind === "final"))
@@ -724,7 +779,7 @@ async function loadWritingDesk() {
   const dailyFinal=documents.find((item)=>item.kind==="daily-final"&&item.candidate_row_id==null);
   const select = document.getElementById("writing-candidate");
   if (!select) return;
-  const storedTopicId = Number(getArticleTopicId(batch.id));
+  const storedTopicId = Number(requestedCandidate ?? getArticleTopicId(batch.id));
   const selectedHotspot = hotspotCandidates.find((item) => Number(item.id) === storedTopicId) || null;
   const selectedCustom = !selectedHotspot && storedTopicId ? candidates.find((item) => Number(item.id) === storedTopicId) || null : null;
   let selectedValue = dailyFinal ? "daily" : "";
@@ -732,7 +787,12 @@ async function loadWritingDesk() {
   let selectedHotspotTopic = null;
   let selectedCustomTopic = null;
   const customCandidates = candidates.filter((item) => !hotspotCandidates.some((hotspot) => Number(hotspot.id) === Number(item.id)));
-  if (selectedHotspot) {
+  if (requestedCandidate !== null && (requestedCandidate === "daily" ? !dailyFinal : !selectedHotspot && !selectedCustom)) {
+    return documentLoadFailed(target, new Error("未找到指定文章"), () => loadWritingDesk(requestedCandidate));
+  }
+  if (requestedCandidate === "daily" && dailyFinal) {
+    selectedValue = "daily";
+  } else if (selectedHotspot) {
     selectedHotspotTopic = selectedHotspot;
     selectedValue = String(selectedHotspot.id);
     selectedCandidate = selectedHotspot;
@@ -812,13 +872,14 @@ async function loadWritingDesk() {
 }
 
 async function loadSelectedDocument() {
-  const requestId=++reviewIssueRequest;
+  const target = beginDocumentLoad();
+  const requestId = reviewIssueRequest;
   visualPlan=null;
   renderVisualPlan();
-  const candidateValue=document.getElementById("writing-candidate")?.value;
+  const candidateValue = target.candidate;
   const candidateId = Number(candidateValue);
   const daily=candidateValue==="daily";
-  const kind = selectedDocKind();
+  const kind = target.kind;
   if (writingTopicPending && String(writingTopicPending.id) === String(candidateValue)) {
     currentDocument = null;
     reviewIssueReport = { documentId: null, status: "unknown", reviewState: "unverified", reviewPending: true, needsReview: false, issueCount: 0, issues: [], groups: [], loading: false };
@@ -855,12 +916,19 @@ async function loadSelectedDocument() {
   }
   let docResult = null;
   try {
-    docResult = await request(`/api/batches/${encodeURIComponent(state.activeBatchId)}/documents?candidateId=${daily?"daily":candidateId}&kind=${daily?`daily-${kind}`:kind}`);
+    docResult = await request(`/api/batches/${encodeURIComponent(target.batchId)}/documents?candidateId=${daily?"daily":candidateId}&kind=${daily?`daily-${kind}`:kind}`);
+    if (typeof docResult?.content !== "string"
+      || (docResult.batch_id != null && docResult.batch_id !== target.batchId)
+      || ("candidate_row_id" in docResult && docResult.candidate_row_id !== (daily ? null : candidateId))
+      || (docResult.kind != null && docResult.kind !== (daily ? `daily-${kind}` : kind))) {
+      throw new Error("文稿内容或归属不符合当前选择");
+    }
   } catch (error) {
-    toast(`文稿加载失败，已保留当前内容：${error.message}`, "error");
-    return;
+    if (error.status !== 404 || error.code !== "DOCUMENT_NOT_FOUND") {
+      return documentLoadFailed(target, error, loadSelectedDocument);
+    }
   }
-  if(requestId!==reviewIssueRequest)return;
+  if (!matchesSelection(target)) return;
   deliveryReport=null;
   currentDocument = docResult?.id ? docResult : null;
   const reviewState = currentDocument?.review_state || (currentDocument?.status === "needs_review" ? "needs_review" : currentDocument?.status === "finalized" ? "passed" : "unverified");
@@ -876,13 +944,14 @@ async function loadSelectedDocument() {
   }
   resetHistory(editor?.value || "");
   editorDirty = false;
-  clearAutoSave();
+  target.ready = true;
+  setWritingDeskAvailability(true);
   setSaveState("saved",docResult?.updated_at?`已保存 · ${new Date(docResult.updated_at).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})}`:"尚未保存");
   renderPreflightSummary(editor?.value||"");
   refreshDelivery();
-  await loadReviewIssues(currentDocument?.id, requestId);
   lastCandidateValue = daily?"daily":String(candidateId || "");
   lastDocKind = kind;
+  await loadReviewIssues(currentDocument?.id, requestId);
 }
 
 function lineDiff(oldText, newText) { return documentLineDiff(oldText, newText); }
@@ -995,12 +1064,17 @@ async function restoreRevision() {
 }
 
 async function saveDocument({automatic=false}={}) {
-  const candidateValue=document.getElementById("writing-candidate")?.value;
+  const target = documentLoad;
+  if (!canEditDocument(target)) {
+    if (!automatic) toast("请先加载当前文稿，再保存", "error");
+    return;
+  }
+  const candidateValue = target.candidate;
   const candidateId = Number(candidateValue);
   const daily=candidateValue==="daily";
   if (!candidateId&&!daily) return toast("请先选择一篇文稿");
   const content = document.getElementById("markdown-editor")?.value || "";
-  const kind = selectedDocKind();
+  const kind = target.kind;
   if (kind === "final") {
     const chars = visibleChars(content);
     // 字数只警告不拦截：超限可在编辑器手动删减
@@ -1017,11 +1091,11 @@ async function saveDocument({automatic=false}={}) {
   clearAutoSave();
   setSaveState("saving",automatic?"自动保存中…":"保存中…");
   try {
-    const docResult = await request(`/api/batches/${encodeURIComponent(state.activeBatchId)}/documents`, {
+    const docResult = await request(`/api/batches/${encodeURIComponent(target.batchId)}/documents`, {
       method: "PUT",
       body: JSON.stringify({ candidateId:daily?null:candidateId, kind:daily?`daily-${kind}`:kind, title, content, status: kind === "final" ? "needs_review" : "draft", reviewState: "unverified" }),
     });
-    if(sequence!==saveSequence)return docResult;
+    if(sequence!==saveSequence || !canEditDocument(target))return;
     deliveryReport=null;
     currentDocument=docResult;
     reviewIssueRequest+=1;
@@ -1040,7 +1114,9 @@ async function saveDocument({automatic=false}={}) {
     if(!automatic)toast(`已保存 ${docResult.file_path}`);
     return docResult;
   } catch(error) {
-    if(sequence===saveSequence){editorDirty=true;setSaveState("error","保存失败 · 点击重试");}
+    if(sequence!==saveSequence || !canEditDocument(target))return;
+    editorDirty=true;
+    setSaveState("error","保存失败 · 点击重试");
     if(!automatic)throw error;
     toast(`自动保存失败：${error.message}`, "error");
     throw error;
@@ -1048,6 +1124,8 @@ async function saveDocument({automatic=false}={}) {
 }
 
 async function aiDraft() {
+  const target = documentLoad;
+  if (!canEditDocument(target)) return;
   const candidateId = Number(document.getElementById("writing-candidate")?.value);
   if (!candidateId) return toast("先在编辑室锁定文章简报");
   const provider = document.getElementById("draft-provider")?.value || state.models?.defaultProvider;
@@ -1060,6 +1138,7 @@ async function aiDraft() {
       method: "POST",
       body: JSON.stringify({ provider, instructions, existingDraft: existing }),
     });
+    if (!canEditDocument(target)) return;
     const editor = document.getElementById("markdown-editor");
     if (editor) { pushHistory(editor.value); editor.value = result.content; lastEditorValue = editor.value; }
     markDocumentDirty();
@@ -1072,10 +1151,11 @@ async function aiDraft() {
 }
 
 async function runDocumentReview() {
-  if (!currentDocument?.id) return toast("请先保存当前文稿");
+  const target = documentLoad;
+  if (!canEditDocument(target) || !currentDocument?.id) return toast("请先保存当前文稿");
   if (editorDirty) {
     await saveDocument();
-    if (editorDirty) return;
+    if (!canEditDocument(target) || editorDirty) return;
   }
   const provider = document.getElementById("draft-provider")?.value || state.models?.defaultProvider;
   const reviewToken = ++reviewIssueRequest;
@@ -1116,20 +1196,24 @@ async function runDocumentReview() {
 }
 
 async function confirmReview() {
-  if (!currentDocument?.id) return toast("请先保存当前文稿");
+  const target = documentLoad;
+  if (!canEditDocument(target) || !currentDocument?.id) return toast("请先保存当前文稿");
   if (editorDirty) {
     await saveDocument();
-    if (editorDirty) return;
+    if (!canEditDocument(target) || editorDirty) return;
   }
   const reportBefore = await request(`/api/documents/${currentDocument.id}/review-issues`);
+  if (!canEditDocument(target)) return;
   const acknowledgedIssueFingerprints = (reportBefore.issues || []).map((item) => item.fingerprint).filter(Boolean);
   const confirmed = await request(`/api/documents/${currentDocument.id}/review-confirm`, {
     method: "POST",
     body: JSON.stringify({ acknowledgedIssueFingerprints, note: "编辑人工确认当前审核建议" }),
   });
+  if (!canEditDocument(target)) return;
   currentDocument = confirmed;
   refreshDelivery();
   const reportAfter = await request(`/api/documents/${currentDocument.id}/review-issues`);
+  if (!canEditDocument(target)) return;
   reviewIssueReport = { ...reportAfter, loading: false, error: null };
   renderReviewHighlights();
   renderReviewIssuePanel();
@@ -1187,25 +1271,12 @@ async function runTypeset(imageDeliveryMode = "auto") {
 window.loadSelectedDocument = loadSelectedDocument;
 // 成稿链完成后的自动跳转桥接：切换到编辑器并打开指定候选的终稿
 window.loadWritingDeskForCandidate = async (candidateId, kind = "final") => {
+  if (candidateId == null) return;
   const requestedKind = candidateId === "daily" ? "final" : kind === "draft" ? "draft" : "final";
   const kindRadio = document.querySelector(`input[name="doc-kind"][value="${requestedKind}"]`);
   if (kindRadio && !kindRadio.checked) kindRadio.checked = true;
-  if (candidateId === "daily") {
-    const select = document.getElementById("writing-candidate");
-    if (!select) return;
-    if (![...select.options].some((option) => option.value === "daily")) await loadWritingDesk();
-    if (![...select.options].some((option) => option.value === "daily")) return;
-    select.value = "daily";
-    await loadSelectedDocument();
-    return;
-  }
-  if (candidateId == null) return;
-  if (state.activeBatchId) setArticleTopicId(state.activeBatchId, Number(candidateId), { silent: true });
-  await loadWritingDesk();
-  const select = document.getElementById("writing-candidate");
-  if (!select || ![...select.options].some((option) => option.value === String(candidateId))) return;
-  select.value = String(candidateId);
-  await loadSelectedDocument();
+  if (state.activeBatchId && candidateId !== "daily") setArticleTopicId(state.activeBatchId, Number(candidateId), { silent: true });
+  await loadWritingDesk(candidateId);
 };
 
 let bound = false;
@@ -1250,6 +1321,10 @@ function bindEditor() {
   document.getElementById("save-document").addEventListener("click", () => saveDocument().catch((error) => toast(error.message, "error")));
   document.getElementById("document-save-state").addEventListener("click", (event) => {
     if (!event.currentTarget.classList.contains("error")) return;
+    if (documentLoad?.retry) {
+      documentLoad.retry().catch((error) => toast(error.message, "error"));
+      return;
+    }
     saveDocument().catch((error) => toast(error.message, "error"));
   });
   document.getElementById("document-history").addEventListener("click",()=>openDocumentHistory().catch((error)=>toast(error.message, "error")));

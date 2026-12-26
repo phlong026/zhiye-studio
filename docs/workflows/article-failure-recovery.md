@@ -41,6 +41,10 @@
 7. **结构化输出有限重试**：审稿/质量门禁的 JSON fallback、标题规划的 JSON fallback 与配图规划 `planImagePlaceholders` 统一经 `completeJsonWithRetry()` 解析。遇到 `MODEL_JSON_TRUNCATED`、`MODEL_JSON_INVALID` 或 `MODEL_JSON_REPAIR_FAILED` 时自动重试一次：仅当模型确实以 `finishReason=length` 撞到长度上限，才把输出预算提升为 `min(供应商上限, max(当前预算×2, 当前预算+2500))`（例如 3500→7000），并附加“压缩重复措辞但保留全部必要字段和结论”的重试提示；多一个/少一个闭合括号这类非长度截断的结构错误保持原预算，并提示检查花括号、方括号、引号与逗号。连接/限流等调用异常和业务校验失败不进入该重试；每次尝试仍各记一条模型调用，解析失败的首条标为 `invalid_output`，重试成功则任务继续。
 8. **排版门禁**：`runTypesetPipeline()` 与两个 HTTP 排版入口在开始前调用 `evaluateTypesetEligibility()`。阻断 reasonCode：`FINAL_DOCUMENT_MISSING`/`FINAL_CONTENT_OUT_OF_SYNC`（`nextAction=save_document`）、`REVIEW_REQUIRED`/`REVIEW_HASH_MISMATCH`（`recheck_review`）、`TITLE_GATE_FAILED`（`edit_title`）；API 返回 409 + `failure` 且不入队排版任务。
 
+## 文稿归属与回退
+
+[文稿接口](../../server/platform/http/routes/media-routes.mjs)在返回正文或保存前核对批次与候选。数据库正文优先。找不到初稿记录时，按[候选工作目录](../../server/platform/core/workspace-paths.mjs)精确查已登记的 `04-draft.md`。历史产物可以没有候选编号，但批次必须一致，有候选编号时也须匹配。路径冲突返回 409，停止覆盖。只有确认归属后确实缺稿才返回 `DOCUMENT_NOT_FOUND`，编辑器据此进入新稿状态。普通保存沿用原有重新审核要求。
+
 ## 入口间差异
 
 - 内部成稿、早报、教程与重新审核都调用 `article-title-gate.mjs`，标题硬约束一致。
