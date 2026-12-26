@@ -197,7 +197,7 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
         });
         const skippedEventIds=new Set((batch.pipeline_failures||[]).filter((item)=>item.stage==='event-card'&&item.status==='skipped')
           .map((item)=>String(item.detail?.eventId||item.object_key.replace(/^event:/,''))));
-        const cardTotal = loadStableBatchEvents({ workspaceRoot: root, batch, hotspots: tagged }).filter((event)=>!skippedEventIds.has(event.event_id)).length;
+        const cardTotal = loadStableBatchEvents({ store, workspaceRoot: root, batch, hotspots: tagged }).filter((event)=>!skippedEventIds.has(event.event_id)).length;
         const cardCount=cardItems.filter((item)=>!skippedEventIds.has(String(item.event_id))).length;
         batch.event_cards = { count: cardTotal ? Math.min(cardCount, cardTotal) : 0, total: cardTotal, skipped: skippedEventIds.size };
       } catch { batch.event_cards = { count: 0, total: 0 }; }
@@ -294,7 +294,7 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
       const eligible = batch.hotspots.filter(isResearchEligibleHotspot).filter((item) => isFreshForBatch(item, batch.batch_date, batchMaxAgeHours(batch)));
       const tagged = eligible.filter((item) => { try { const tags = JSON.parse(item.raw_json || '{}').aiTags; return tags?.eventKey && tags?.preScores; } catch { return false; } });
       if (tagged.length) {
-        const scored = selectSocialCandidates(preselection(loadStableBatchEvents({ workspaceRoot: root, batch, hotspots: tagged }), batch.batch_date), tagged.length, true);
+        const scored = selectSocialCandidates(preselection(loadStableBatchEvents({ store, workspaceRoot: root, batch, hotspots: tagged }), batch.batch_date), tagged.length, true);
         const selectedKeys = new Set(selectSocialPool(scored, 10, G_SOCIAL_MATERIAL_CAPS).map((item) => item.eventId ?? item.hotspotId ?? item.title));
         items = scored.map((item, index) => ({ ...item, socialRank: index + 1, selected: selectedKeys.has(item.eventId ?? item.hotspotId ?? item.title) }));
       }
@@ -361,7 +361,7 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
     try { ranking = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
     if (!ranking || !Array.isArray(ranking.items) || ranking.titleVersion !== 2 || ranking.scoringVersion !== EVENT_HEAT_RANKING_VERSION) {
       const rankingHotspots = batch.hotspots.filter(isResearchEligibleHotspot).filter((item) => isFreshForBatch(item, batch.batch_date, batchMaxAgeHours(batch)));
-      ranking = buildEventHeatRanking({ store, batch, events: loadStableBatchEvents({ workspaceRoot: root, batch, hotspots: rankingHotspots }), previousItems: loadPreviousEventHeatItems({ store, workspaceRoot: root, batch }) });
+      ranking = buildEventHeatRanking({ store, batch, events: loadStableBatchEvents({ store, workspaceRoot: root, batch, hotspots: rankingHotspots }), previousItems: loadPreviousEventHeatItems({ store, workspaceRoot: root, batch }) });
       cacheJson(file, ranking);
     }
     return respond(json, response, 200, ranking);
@@ -377,7 +377,7 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
       eventHeatRanking = fs.existsSync(heatFile) ? JSON.parse(fs.readFileSync(heatFile, 'utf8')) : null;
     } catch { eventHeatRanking = null; }
     if (!eventHeatRanking || !Array.isArray(eventHeatRanking.items) || eventHeatRanking.titleVersion !== 2 || eventHeatRanking.scoringVersion !== EVENT_HEAT_RANKING_VERSION) {
-      eventHeatRanking = buildEventHeatRanking({ store, batch, events: loadStableBatchEvents({ workspaceRoot: root, batch, hotspots: eligible }), previousItems: loadPreviousEventHeatItems({ store, workspaceRoot: root, batch }) });
+      eventHeatRanking = buildEventHeatRanking({ store, batch, events: loadStableBatchEvents({ store, workspaceRoot: root, batch, hotspots: eligible }), previousItems: loadPreviousEventHeatItems({ store, workspaceRoot: root, batch }) });
       cacheJson(heatFile, eventHeatRanking);
     }
     const memberships = store.listEventHotspots?.({ batchId, limit: Math.max(1, batch.hotspots.length) }) || [];

@@ -36,7 +36,7 @@ export function evaluateTypesetEligibility({ store, batchId, candidateId = null,
       nextAction: 'inspect_context', message: '待排版文稿不存在或不属于当前批次' });
     return { eligible: false, failure, finalPath: '', workdir: '' };
   }
-  const workdir = daily ? path.join(batchArticlesDir(workspaceRoot, batch), 'daily') : candidateArticleDir(workspaceRoot, batch, candidate);
+  const workdir = daily ? path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily') : candidateArticleDir(workspaceRoot, batch, candidate, store);
   const finalPath = daily ? path.join(workdir, '03-FINAL.md') : path.join(workdir, '09-FINAL.md');
   const document = store.getDocument?.(batchId, daily ? null : candidate.id, kind) || null;
   const fail = (reasonCode, nextAction, message, extra = {}) => ({

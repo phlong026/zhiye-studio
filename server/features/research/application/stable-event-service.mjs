@@ -29,13 +29,13 @@ function coversHotspots(events, hotspots) {
   return expected.size > 0 && expected.size === actual.size && [...expected].every((id) => actual.has(id));
 }
 
-function sourcesDir(workspaceRoot, batch) {
-  return path.join(batchTopicsDir(workspaceRoot, batch), 'sources');
+function sourcesDir(workspaceRoot, batch, store) {
+  return path.join(batchTopicsDir(workspaceRoot, batch, store), 'sources');
 }
 
 // 生产链路的稳定事件唯一入口：优先复用当前批次稳定事件产物，缺失时在事件卡阶段前置解析。
-export function loadStableBatchEvents({ workspaceRoot, batch, hotspots = [] } = {}) {
-  const dir = sourcesDir(workspaceRoot, batch);
+export function loadStableBatchEvents({ store, workspaceRoot, batch, hotspots = [] } = {}) {
+  const dir = sourcesDir(workspaceRoot, batch, store);
   const clusters = readJson(path.join(dir, 'event-clusters.json'))?.events;
   if (Array.isArray(clusters) && clusters.length && clusters.every((event) => String(event.event_id || '').startsWith('S')) && coversHotspots(clusters, hotspots)) return clusters;
   const shadow = readJson(path.join(dir, 'event-resolution-shadow.json'));
@@ -46,12 +46,12 @@ export function loadStableBatchEvents({ workspaceRoot, batch, hotspots = [] } = 
 }
 
 export function resolveStableBatchEvents({ store, workspaceRoot, batch, hotspots = [], onProgress = () => {} } = {}) {
-  const existing = loadStableBatchEvents({ workspaceRoot, batch, hotspots });
+  const existing = loadStableBatchEvents({ store, workspaceRoot, batch, hotspots });
   if (existing.length) return existing;
 
   const history = loadShadowHistory({ store, workspaceRoot, currentBatchId: batch.id, limit: 30 });
   const shadow = resolveEventShadow({ batch, hotspots, legacyClusters: [], history });
-  const dir = sourcesDir(workspaceRoot, batch);
+  const dir = sourcesDir(workspaceRoot, batch, store);
   const shadowPath = path.join(dir, 'event-resolution-shadow.json');
   const diffPath = path.join(dir, 'event-resolution-shadow-diff.json');
   writeJson(shadowPath, shadow);

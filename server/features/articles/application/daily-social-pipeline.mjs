@@ -41,13 +41,13 @@ function readJson(filePath, fallback = null) {
   try { return fs.existsSync(filePath) ? JSON.parse(fs.readFileSync(filePath, 'utf8')) : fallback; } catch { return fallback; }
 }
 
-export function dailySocialDir(workspaceRoot, batch) {
-  return path.join(batchArticlesDir(workspaceRoot, batch), 'daily', 'social');
+export function dailySocialDir(workspaceRoot, batch, store) {
+  return path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily', 'social');
 }
 
-export function readDailySocialManifest(workspaceRoot, batch) {
+export function readDailySocialManifest(workspaceRoot, batch, store) {
   try {
-    const file = path.join(dailySocialDir(workspaceRoot, batch), MANIFEST_FILE);
+    const file = path.join(dailySocialDir(workspaceRoot, batch, store), MANIFEST_FILE);
     if (!fs.existsSync(file)) return null;
     const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
     return manifest && manifest.kind === 'social-cards' && Number(manifest.candidateId) > 0 && Array.isArray(manifest.images) ? manifest : null;
@@ -188,7 +188,7 @@ export async function runDailySocialPipeline({ gateway, store, batchId, provider
   const defaults = morningBriefEditorialDefaults({ focus: sourceFocus });
   onProgress('早报图文 1/6 创建早报图文候选与事件事实基座');
   const candidate = createMorningBriefCandidate({ store, batch, newsItems: events, focus: sourceFocus, date });
-  const workdir = candidateSocialCardDir(workspaceRoot, batch, candidate);
+  const workdir = candidateSocialCardDir(workspaceRoot, batch, candidate, store);
   fs.mkdirSync(workdir, { recursive: true });
   const fact = buildMorningBriefFact(events, { focus: sourceFocus, range: sourceRange, date });
   const factSheet = store.saveRepositoryFactSheet(candidate.id, {
@@ -342,7 +342,7 @@ export async function runDailySocialPipeline({ gateway, store, batchId, provider
     focuses,
     generatedAt: new Date().toISOString(),
   };
-  const manifestPath = path.join(dailySocialDir(workspaceRoot, batch), MANIFEST_FILE);
+  const manifestPath = path.join(dailySocialDir(workspaceRoot, batch, store), MANIFEST_FILE);
   fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
   store.upsertArtifact({ batchId, candidateId: candidate.id, track: 'social_cards', kind: '早报图文', name: '早报图文清单', path: manifestPath, size: fs.statSync(manifestPath).size, modifiedAt: fs.statSync(manifestPath).mtime.toISOString() });

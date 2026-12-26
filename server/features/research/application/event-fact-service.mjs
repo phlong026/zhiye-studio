@@ -40,10 +40,10 @@ export function eventGroupsForCandidate({ store, workspaceRoot, candidate, conte
   }
   const maxAgeHours = Number(batch?.max_age_hours) || defaultMaxAgeHours;
   const eligible = batch.hotspots.filter(isResearchEligibleHotspot).filter((item) => isFreshForBatch(item, batch.batch_date, maxAgeHours));
-  const cardFile = path.join(batchTopicsDir(workspaceRoot, batch), 'sources', 'event-cards.json');
+  const cardFile = path.join(batchTopicsDir(workspaceRoot, batch, store), 'sources', 'event-cards.json');
   let cardMap = new Map();
   try { cardMap = new Map((JSON.parse(fs.readFileSync(cardFile, 'utf8'))?.items || []).map((item) => [String(item.event_id), item])); } catch {}
-  const stableEvents = loadStableBatchEvents({ workspaceRoot, batch, hotspots: eligible });
+  const stableEvents = loadStableBatchEvents({ store, workspaceRoot, batch, hotspots: eligible });
   const wanted = new Set(candidate.composite ? store.candidateHotspots(candidate.id).map((h) => h.id) : [candidate.hotspot_id]);
   const groups = [];
   for (const event of stableEvents) {

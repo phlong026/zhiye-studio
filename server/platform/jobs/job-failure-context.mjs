@@ -12,10 +12,10 @@ export function jobFailureContext({ store, job, config } = {}) {
     const batch = store?.getBatch?.(job.batchId);
     const workspaceRoot = config?.workspaceRoot || process.cwd();
     if (batch) {
-      if (job.type === 'daily') return { stage, artifactPath: path.join(batchArticlesDir(workspaceRoot, batch), 'daily') };
+      if (job.type === 'daily') return { stage, artifactPath: path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily') };
       if (job.candidateId != null) {
         const candidate = store.getCandidate?.(job.candidateId);
-        if (candidate) return { stage, artifactPath: candidateArticleDir(workspaceRoot, batch, candidate) };
+        if (candidate) return { stage, artifactPath: candidateArticleDir(workspaceRoot, batch, candidate, store) };
       }
     }
   } catch { /* 失败路径只做 best-effort 提示，不影响原始错误 */ }

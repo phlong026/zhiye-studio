@@ -17,7 +17,7 @@ export function loadPreviousEventHeatItems({ store, workspaceRoot, batch, limit 
     .sort((left, right) => String(right.batch_date || '').localeCompare(String(left.batch_date || ''))
       || String(right.created_at || '').localeCompare(String(left.created_at || '')));
   for (const previous of previousBatches) {
-    const file = path.join(batchTopicsDir(workspaceRoot, previous), 'sources', 'event-heat-ranking.json');
+    const file = path.join(batchTopicsDir(workspaceRoot, previous, store), 'sources', 'event-heat-ranking.json');
     try {
       const payload = JSON.parse(fs.readFileSync(file, 'utf8'));
       if (Array.isArray(payload?.items)) return payload.items;

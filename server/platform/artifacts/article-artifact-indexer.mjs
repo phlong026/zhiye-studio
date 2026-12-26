@@ -204,8 +204,11 @@ export function indexArticleArtifacts(store, roots = []) {
       let scanError = '';
       if (text === null) { status = 'unreadable'; scanError = '文件无法读取'; }
       try {
+        // Reindexing enriches metadata. It cannot transfer an existing file
+        // to another batch or clear a known owner when a document is missing.
+        const registered = store.getArtifactByPath(filePath);
         store.upsertArtifact({
-          batchId: relation.batchId,
+          batchId: registered ? registered.batch_id : relation.batchId,
           candidateId: null,
           track: 'article',
           kind: artifactType,

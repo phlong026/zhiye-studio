@@ -228,7 +228,7 @@ export async function runArticleImagePipeline({gateway,store,batchId,candidateId
   const daily=documentKind==='daily-final';
   const batch=store.getBatch(batchId),candidate=daily?{id:null}:store.getCandidate(Number(candidateId));
   if(!batch||(!daily&&(!candidate||candidate.batch_id!==batchId)))throw new Error('文章候选不存在或不属于当前批次');
-  const workdir=daily?path.join(batchArticlesDir(workspaceRoot,batch),'daily'):candidateArticleDir(workspaceRoot,batch,candidate);
+  const workdir=daily?path.join(batchArticlesDir(workspaceRoot,batch, store),'daily'):candidateArticleDir(workspaceRoot,batch,candidate, store);
   const finalPath=path.join(workdir,daily?'03-FINAL.md':'09-FINAL.md');
   if(!fs.existsSync(finalPath))throw new Error('缺少终稿，请先完成成稿链');
   checkCancelled(signal);

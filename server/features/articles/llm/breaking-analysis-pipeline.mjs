@@ -169,7 +169,7 @@ export async function runBreakingAnalysisPipeline({gateway,store,batchId,provide
   if(!analysis)throw new Error('全部素材均抓取失败，请补充可访问链接或正文');
   const {article,social,micro}=analysis;
   store.saveBreakingAnalysis(batchId,analysis);
-  const dir=batchTopicsDir(workspaceRoot,batch),sourcesDir=path.join(dir,'sources');fs.mkdirSync(sourcesDir,{recursive:true});
+  const dir=batchTopicsDir(workspaceRoot,batch, store),sourcesDir=path.join(dir,'sources');fs.mkdirSync(sourcesDir,{recursive:true});
   const jsonPath=path.join(sourcesDir,'breaking-analysis.json'),mdPath=path.join(sourcesDir,'breaking-fact-base.md');
   fs.writeFileSync(jsonPath,JSON.stringify(analysis,null,2),'utf8');fs.writeFileSync(mdPath,markdown(analysis,analysis.sources),'utf8');
   for(const [kind,name,file] of [['突发事件分析','breaking-analysis.json',jsonPath],['突发事件事实基座','breaking-fact-base.md',mdPath]]){const stat=fs.statSync(file);store.upsertArtifact({batchId,kind,name,path:file,size:stat.size,modifiedAt:stat.mtime.toISOString()});}

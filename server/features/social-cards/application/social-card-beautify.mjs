@@ -674,7 +674,7 @@ export async function runSocialCardCopyOnly({ gateway, store, batchId, candidate
   const batch = store.getBatch(batchId);
   const candidate = store.getCandidate(candidateId);
   if (!batch || !candidate) throw new Error('图文候选不存在');
-  const workdir = candidateSocialCardDir(workspaceRoot, batch, candidate);
+  const workdir = candidateSocialCardDir(workspaceRoot, batch, candidate, store);
   const context = buildBeautifyContext({ workdir, original: '', candidate, editorial: store.getCardEditorial?.(candidateId) || {}, store });
   if (!context.storyboardPageCount) throw new Error('请先生成故事板，再单独生成配套文案');
   const editorial = store.getCardEditorial?.(candidateId) || {};
@@ -738,7 +738,7 @@ export async function runSocialCardBeautify({ gateway, store, batchId, candidate
   const batch = store.getBatch(batchId);
   const candidate = store.getCandidate(candidateId);
   if (!batch || !candidate) throw new Error('图文候选不存在');
-  const workdir = candidateSocialCardDir(workspaceRoot, batch, candidate);
+  const workdir = candidateSocialCardDir(workspaceRoot, batch, candidate, store);
   invalidateSocialVisualDelivery({workdir,store,batchId,candidateId});
   const originalPath = path.join(workdir, 'my-design.html');
   const originalHtml = fs.existsSync(originalPath) ? fs.readFileSync(originalPath, 'utf8') : '';

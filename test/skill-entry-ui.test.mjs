@@ -101,7 +101,7 @@ test('每日早报第二步支持文章与图文二选一，图文结果独立�
   assert.match(daily,/await window\.go\(`dashboard\/record\/\$\{encodeURIComponent\(batchId\)\}`\)/);
   assert.match(routes,/const outputKind = input\.outputKind === 'social' \? 'social' : 'article'/);
   assert.match(routes,/outputKind,/);
-  assert.match(routes,/readDailySocialManifest\(workspaceRoot, reportBatch\)/);
+  assert.match(routes,/readDailySocialManifest\(workspaceRoot, reportBatch, store\)/);
   assert.match(routes,/zipUrl:/);
   assert.match(routes,/htmlUrl:/);
   assert.match(routes,/detailUrl:/);

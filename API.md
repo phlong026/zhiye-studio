@@ -736,7 +736,7 @@ AI 起草（单步）{ provider, instructions, existingDraft }
 → 产物柜
 
 ### POST /api/artifacts/reindex
-重新扫描工作区，建立产物索引
+重新扫描工作区，建立产物索引。保留明确登记的批次和候选。同日多个批次共享的旧日期目录不会自动指定批次。
 → 产物柜
 
 ### GET /api/article-artifacts
@@ -744,7 +744,7 @@ AI 起草（单步）{ provider, instructions, existingDraft }
 → 发布中心文章索引
 
 ### POST /api/article-artifacts/reindex
-扫描文章目录和配置的内容根目录，提取文章标题、日期、版本、URL、文档/计划/栏目/素材及证据资产关联。
+扫描文章目录和配置的内容根目录，提取文章标题、日期、版本、URL、文档/计划/栏目/素材及证据资产关联。文章索引不会清空或改派通用产物已登记的批次。
 → 发布中心文章索引
 
 ### GET /api/artifacts/:id/content

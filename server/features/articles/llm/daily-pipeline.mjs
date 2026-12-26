@@ -142,7 +142,7 @@ export async function runDailyPipeline({ gateway, store, batchId, provider, work
     };
   }
 
-  const workdir = path.join(batchArticlesDir(workspaceRoot, batch), 'daily');
+  const workdir = path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily');
   const factPath = path.join(workdir, '01-news-items.json');
   writeFile(factPath, JSON.stringify({ batch_id: batchId, generated_at: new Date().toISOString(), source: radarSource ? 'radar' : 'batch', time_range: radarSource ? sourceRange : null, focus: focusContext, items: newsItems }, null, 2));
   const historicalSnapshot=snapshotId?store.getGenerationSnapshot?.(snapshotId):null;

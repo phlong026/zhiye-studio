@@ -1,3 +1,4 @@
+import { candidateArticleDir, batchArticlesDir as resolveBatchArticlesDir } from '../../core/workspace-paths.mjs';
 import { readArticleDesign, saveArticleDesign, matchesArticleTypeset } from '../../../features/articles/application/article-design.mjs';
 import { executeCapability } from '../../tools/capability-runtime.mjs';
 import { createStoreExecutionLogger } from '../../tools/execution-log.mjs';
@@ -17,18 +18,26 @@ import { evaluateTypesetEligibility, normalizeDocumentSaveState } from '../../..
 // file there is not a blank draft. Only a matching document can reclaim it.
 const documentNames = { draft: '04-draft.md', final: '09-FINAL.md', 'daily-draft': '02-draft.md', 'daily-final': '03-FINAL.md' };
 function documentFile(context, batch, candidate, kind) {
-  const { path, fs, store, config, articleWorkdir, batchArticlesDir } = context;
-  const dir = candidate ? articleWorkdir(batch, candidate) : path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+  const { path, fs, store, config: { workspaceRoot } } = context;
+  const locate = owner => candidate ? candidateArticleDir(workspaceRoot, batch, candidate, owner)
+    : path.join(resolveBatchArticlesDir(workspaceRoot, batch, owner), 'daily');
+  const dir = locate(store);
   const fileName = documentNames[kind];
   const filePath = path.join(dir, fileName);
+  const historical = locate();
+  // Unlike a new generation job, an editor opening an existing ambiguous
+  // filename must surface the conflict instead of starting with a blank draft.
+  if (historical !== dir && fs.existsSync(path.join(historical, fileName))) return { conflict: true };
   const artifact = store.getArtifactByPath(filePath);
   const candidateId = candidate?.id ?? null;
-  let conflict = artifact && (artifact.batch_id !== batch.id
+  let conflict = artifact && ((artifact.batch_id != null && artifact.batch_id !== batch.id)
     || (artifact.candidate_row_id != null && artifact.candidate_row_id !== candidateId));
-  if (!artifact && fs.existsSync(filePath)) {
-    const legacy = candidate ? path.basename(dir) === batch.batch_date + '-' + candidate.candidate_id.toLowerCase()
-      : path.basename(path.dirname(dir)) === batch.batch_date;
-    if (legacy) conflict = store.getDocument(batch.id, candidateId, kind)?.file_path !== filePath;
+  const legacy = candidate ? path.basename(dir) === batch.batch_date + '-' + candidate.candidate_id.toLowerCase()
+    : path.basename(path.dirname(dir)) === batch.batch_date;
+  if (!conflict && legacy && fs.existsSync(filePath)) {
+    const explicit = artifact?.batch_id === batch.id && (candidate && artifact.candidate_row_id === candidateId
+      || !store.sharesBatchDate(batch));
+    if (!explicit) conflict = store.getDocument(batch.id, candidateId, kind)?.file_path !== filePath;
   }
   return { fileName, filePath, artifact, conflict };
 }
@@ -99,13 +108,13 @@ export async function handleMediaRoutes(context) {
   if (dailyImageMatch && request.method === 'GET') {
     const batch = store.getBatch(decodeURIComponent(dailyImageMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    return json(response, 200, await imageWorkspaceResponse(path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily')));
+    return json(response, 200, await imageWorkspaceResponse(path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily')));
   }
   const dailyImageGenerateMatch = pathname.match(/^\/api\/batches\/([^/]+)\/daily\/images\/([^/]+)\/generate$/);
   if (dailyImageGenerateMatch && request.method === 'POST') {
     const batch = store.getBatch(decodeURIComponent(dailyImageGenerateMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     const id = decodeURIComponent(dailyImageGenerateMatch[2]);
     const item = getImageWorkspace(workdir).items.find((entry) => entry.id === id);
     if (!item?.generate) return json(response, 400, { error:'该占位未标记为可生成' });
@@ -124,14 +133,14 @@ export async function handleMediaRoutes(context) {
   if (dailyImageItemMatch && request.method === 'POST') {
     const batch = store.getBatch(decodeURIComponent(dailyImageItemMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     return json(response, 200, saveLocalImage(workdir, decodeURIComponent(dailyImageItemMatch[2]), await body(request)));
   }
   const dailyImageLocalMatch = pathname.match(/^\/api\/batches\/([^/]+)\/daily\/images\/([^/]+)\/local$/);
   if (dailyImageLocalMatch && request.method === 'GET') {
     const batch = store.getBatch(decodeURIComponent(dailyImageLocalMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     const item = getImageWorkspace(workdir).items.find((entry) => entry.id === decodeURIComponent(dailyImageLocalMatch[2]));
     if (!item?.localPath || !isInsideRoots(item.localPath, [workdir]) || !fs.existsSync(item.localPath)) return json(response, 404, { error:'本地图片不存在' });
     response.writeHead(200, { 'content-type':item.mimeType || mime[path.extname(item.localPath)] || 'application/octet-stream', 'cache-control':'no-store' });
@@ -141,7 +150,7 @@ export async function handleMediaRoutes(context) {
   if (dailyImageCdnMatch && request.method === 'POST') {
     const batch = store.getBatch(decodeURIComponent(dailyImageCdnMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     return json(response, 200, await uploadImageToCdn(workdir, decodeURIComponent(dailyImageCdnMatch[2]), {
       authorizedExternalWrite:true,store,batchId:batch.id,skillId:'wechat-article-typeset',
     }));
@@ -159,7 +168,7 @@ export async function handleMediaRoutes(context) {
   if (dailyCoverLocalMatch && request.method === 'GET') {
     const batch = store.getBatch(decodeURIComponent(dailyCoverLocalMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     const coverPath = path.join(workdir, 'images', 'cover.png');
     if (!isInsideRoots(coverPath, [workdir]) || !fs.existsSync(coverPath)) return json(response, 404, { error:'封面图不存在' });
     response.writeHead(200, { 'content-type':'image/png', 'cache-control':'no-store' });
@@ -169,7 +178,7 @@ export async function handleMediaRoutes(context) {
   if (dailyCoverHtmlMatch && request.method === 'GET') {
     const batch = store.getBatch(decodeURIComponent(dailyCoverHtmlMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     const htmlPath = path.join(workdir, 'images', 'ai-cover.html');
     if (!isInsideRoots(htmlPath, [workdir]) || !fs.existsSync(htmlPath)) return json(response, 404, { error:'AI 封面 HTML 不存在' });
     response.writeHead(200, { 'content-type':'text/html; charset=utf-8', 'cache-control':'no-store', 'content-security-policy':"default-src 'none'; style-src 'unsafe-inline'; img-src data:;" });
@@ -179,7 +188,7 @@ export async function handleMediaRoutes(context) {
   if (dailyCoverMatch && request.method === 'GET') {
     const batch = store.getBatch(decodeURIComponent(dailyCoverMatch[1]));
     if (!batch) return json(response, 404, { error:'批次不存在' });
-    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily');
+    const workdir = path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily');
     const coverPath = path.join(workdir, 'images', 'cover.png');
     if (!fs.existsSync(coverPath)) return json(response, 200, { exists:false });
     const stat = fs.statSync(coverPath);
@@ -503,7 +512,7 @@ export async function handleMediaRoutes(context) {
     const provider = input.provider || models.config.defaultProvider;
     const providerConfig = models.config.providers[provider];
     if (!providerConfig) return json(response, 400, { error:'未知模型服务商' });
-    const workdir = daily ? path.join(batchArticlesDir(config.workspaceRoot, batch), 'daily') : articleWorkdir(batch, candidate);
+    const workdir = daily ? path.join(batchArticlesDir(config.workspaceRoot, batch, store), 'daily') : articleWorkdir(batch, candidate);
     const materialBrief = candidate?.editorial?.material_brief && typeof candidate.editorial.material_brief === 'object' ? candidate.editorial.material_brief : {};
     const stanceDecision = deriveWritingStance({ articleType: materialBrief.article_type || (daily ? 'wechat-mp-daily' : ''), materialBrief, editorial: candidate?.editorial || {} });
     const visualDecision = visualPolicyForStance({ stance: stanceDecision.stance, articleType: materialBrief.article_type || (daily ? 'wechat-mp-daily' : '') });

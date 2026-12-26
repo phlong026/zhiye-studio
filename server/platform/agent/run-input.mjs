@@ -88,19 +88,19 @@ function inputFilesForRun({ root, store, trace, batchWorkdir }) {
   const candidate = candidateId != null ? store.getCandidate?.(candidateId) : null;
   if (candidate) {
     if (entryPoint.includes('social-card') || entryPoint.includes('visual')) {
-      const dir = candidateSocialCardDir(root, batch, candidate);
+      const dir = candidateSocialCardDir(root, batch, candidate, store);
       addKnown(files, '图文卡片计划', path.join(dir, 'card-plan.json'), 'social-card.plan');
       addKnown(files, '图文事实材料', path.join(dir, 'fact-sheet.md'), 'social-card.inputs');
     }
     if (entryPoint.includes('article') || entryPoint.includes('tutorial') || entryPoint.includes('daily') || entryPoint.includes('cover')) {
-      const dir = candidateArticleDir(root, batch, candidate);
+      const dir = candidateArticleDir(root, batch, candidate, store);
       addKnown(files, '文章简报', path.join(dir, '00-article-brief.md'), 'article.brief');
       addKnown(files, '研究选择', path.join(dir, 'editorial-research-selection.json'), 'article.research');
     }
   }
 
   if (!files.length && (entryPoint.includes('article') || entryPoint.includes('daily'))) {
-    addKnown(files, '批次文章目录', path.join(batchArticlesDir(root, batch), '00-article-brief.md'), 'article.brief');
+    addKnown(files, '批次文章目录', path.join(batchArticlesDir(root, batch, store), '00-article-brief.md'), 'article.brief');
   }
   return files;
 }

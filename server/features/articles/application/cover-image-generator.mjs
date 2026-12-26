@@ -27,7 +27,7 @@ export async function runCoverImageJob({ gateway, store, batchId, candidateId, p
   const candidate = daily ? null : store.getCandidate(Number(candidateId));
   if (!daily && !candidate) throw new Error('候选不存在');
   const accountContext = getAccountContext({workspaceRoot});
-  const workdir = daily ? path.join(batchArticlesDir(workspaceRoot, batch), 'daily') : candidateArticleDir(workspaceRoot, batch, candidate);
+  const workdir = daily ? path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily') : candidateArticleDir(workspaceRoot, batch, candidate, store);
   const finalDoc = store.getDocument(batchId, daily ? null : candidate.id, daily ? 'daily-final' : 'final');
   if (!finalDoc) throw new Error(daily ? '缺少早报终稿，请先完成批次早报' : '缺少成稿终稿，请先完成成稿链');
   // title 字段已统一为正文 H1（成稿链保存时提取），封面直接以它为原题

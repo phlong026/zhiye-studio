@@ -104,7 +104,7 @@ export function createRouteHelpers({ store, config, batchWorkdir }) {
       const cardMap = new Map((JSON.parse(fs.readFileSync(file, 'utf8'))?.items || []).map((card) => [String(card.event_id), card]));
       const eligible = (batch.hotspots || []).filter(isResearchEligibleHotspot)
         .filter((item) => isFreshForBatch(item, batch.batch_date, batchMaxAgeHours(batch)));
-      const clusters = loadStableBatchEvents({ workspaceRoot: config.workspaceRoot, batch, hotspots: eligible });
+      const clusters = loadStableBatchEvents({ store, workspaceRoot: config.workspaceRoot, batch, hotspots: eligible });
       const result = new Map();
       for (const cluster of clusters) {
         const card = cardMap.get(String(cluster.event_id));

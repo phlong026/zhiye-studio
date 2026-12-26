@@ -25,9 +25,7 @@ function dirStats(dir) {
 // 收集批次占用的产物目录。按日期命名的遗留目录可能被同日其它批次共享（ID 目录隔离规则
 // 生效前的历史数据），此时标记 skipped 不纳入删除，避免误删共享数据。
 export function batchWorkspaceDirs(workspaceRoot, store, batch) {
-  const sharedDate = store
-    .listBatches(1000)
-    .some((item) => item.id !== batch.id && item.batch_date === batch.batch_date);
+  const sharedDate = store.sharesBatchDate(batch, { includeBreaking: true });
   const resolved = [
     ['articles', batchArticlesDir(workspaceRoot, batch)],
     ['topics', batchTopicsDir(workspaceRoot, batch)],
@@ -46,7 +44,7 @@ export function batchWorkspaceDirs(workspaceRoot, store, batch) {
     const isLegacyDateDir = batch.batch_type !== 'breaking'
       && path.basename(dir).startsWith(String(batch.batch_date))
       && !path.basename(dir).startsWith(String(batch.id));
-    dirs.push({ kind, dir, skipped: isLegacyDateDir && sharedDate });
+    dirs.push({ kind, dir, skipped: isLegacyDateDir && (sharedDate || !store.canUseLegacyDirectory(batch, dir)) });
   }
   return dirs;
 }
@@ -77,7 +75,22 @@ export function deleteBatchPermanently(workspaceRoot, store, batchId) {
     throw new Error('只有已归档批次可以彻底删除');
   }
   const removedDirectories = [];
-  for (const entry of batchWorkspaceDirs(workspaceRoot, store, batch)) {
+  const directories = batchWorkspaceDirs(workspaceRoot, store, batch);
+  // Some historical drafts were saved before artifact registration. Keep the
+  // path of any retained document in the same audit table as normal files so
+  // deleting the batch detaches it instead of allowing the next scan to claim it.
+  const retained = directories.filter(entry => entry.skipped).map(entry => path.resolve(entry.dir) + path.sep);
+  if (retained.length) {
+    for (const doc of store.listDocuments(batchId)) {
+      if (!doc.file_path || !retained.some(prefix => path.resolve(doc.file_path).startsWith(prefix))) continue;
+      const file = path.resolve(doc.file_path);
+      if (store.getArtifactByPath(file) || !fs.existsSync(file)) continue;
+      const stat = fs.lstatSync(file);
+      if (stat.isFile()) store.upsertArtifact({ batchId, candidateId: doc.candidate_row_id, kind: '历史文稿',
+        name: path.basename(file), path: file, size: stat.size, modifiedAt: stat.mtime.toISOString() });
+    }
+  }
+  for (const entry of directories) {
     if (entry.skipped || !fs.existsSync(entry.dir)) continue;
     fs.rmSync(entry.dir, { recursive: true, force: true });
     removedDirectories.push(entry.dir);

@@ -398,7 +398,7 @@ export function prepareArticlePipelineContext({ store, batchId, candidateId, wor
   if(!editorialReadiness.ready)throw new Error(`编辑底稿未就绪,仍缺：${editorialReadiness.missing.join('、')}`);
   // F 分数只决定自动入池；能完成编辑会并锁定简报，表示作者已人工确认该选题，
   // 手动确认的低分选题也应允许进入成稿链。
-  const batch=store.getBatch(batchId); const workdir=candidateArticleDir(workspaceRoot,batch,candidate);
+  const batch=store.getBatch(batchId); const workdir=candidateArticleDir(workspaceRoot,batch,candidate, store);
   const sourceInput=readArticleSourceInput({candidate,workspaceRoot,store});
   const sourceUrls=sourceInput.sourceUrls.join(String.fromCharCode(10));
   const readerStake=String(candidate.reader_stake||'').trim();
@@ -487,7 +487,7 @@ export async function runArticlePipeline({gateway,store,batchId,candidateId,prov
     flushStages();
   };
   onProgress('Step 0/1 校验锁定简报');
-  const briefPath=path.join(workdir,'00-article-brief.md'); const sourceBrief=path.join(batchTopicsDir(workspaceRoot,batch),candidate.candidate_id,'article-brief.md');
+  const briefPath=path.join(workdir,'00-article-brief.md'); const sourceBrief=path.join(batchTopicsDir(workspaceRoot,batch, store),candidate.candidate_id,'article-brief.md');
   const sourceBriefText=fs.existsSync(sourceBrief)?fs.readFileSync(sourceBrief,'utf8'):`---\nbrief_status: LOCKED\ncandidate_id: ${candidate.candidate_id}\ndistribution_lane: ${brief.distributionLane}\nreader_stake: ${brief.readerStake}\nexperience_required: ${brief.experienceRequired}\ndecision_source: explicit-user\nfinal_readiness: WRITE_NOW\n---\n\n# ${brief.topic}\n\n## 采用的研判主线\n${brief.researchBasis}\n\n## 锁定命题\n${brief.thesis}\n`;
   const briefWithStance=/^writing_stance\s*:/m.test(sourceBriefText)
     ? sourceBriefText
@@ -846,9 +846,9 @@ export async function runArticleReview({ gateway, store, batchId, candidateId = 
   if (!batch) throw new Error('批次不存在');
   const candidate = candidateId == null ? null : store.getCandidate(candidateId);
   if (candidateId != null && (!candidate || candidate.batch_id !== batchId)) throw new Error('候选不存在或不属于当前批次');
-  const workdir = candidate ? candidateArticleDir(workspaceRoot, batch, candidate)
-    : documentKind.startsWith('daily-') ? path.join(batchArticlesDir(workspaceRoot, batch), 'daily')
-      : batchArticlesDir(workspaceRoot, batch);
+  const workdir = candidate ? candidateArticleDir(workspaceRoot, batch, candidate, store)
+    : documentKind.startsWith('daily-') ? path.join(batchArticlesDir(workspaceRoot, batch, store), 'daily')
+      : batchArticlesDir(workspaceRoot, batch, store);
   const article = String(document.content || '');
   if (!article.trim()) throw new Error('当前文稿为空，无法执行自动审核');
   const factBase = readJsonIfPresent(path.join(workdir, '02-fact-base.json'),

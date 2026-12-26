@@ -13,8 +13,8 @@ function dayOffset(days) {
   return date.toISOString().slice(0, 10);
 }
 
-function shadowSummary(workspaceRoot, batch) {
-  const file = path.join(batchTopicsDir(workspaceRoot, batch), 'sources', 'event-resolution-shadow-diff.json');
+function shadowSummary(workspaceRoot, batch, store) {
+  const file = path.join(batchTopicsDir(workspaceRoot, batch, store), 'sources', 'event-resolution-shadow-diff.json');
   const payload = readJson(file) || {};
   const legacy = Number(payload.legacy?.event_count || 0);
   const shadow = Number(payload.shadow?.event_count || 0);
@@ -40,7 +40,7 @@ export function buildEventResolutionOperationsMetrics({ store, workspaceRoot, da
   const windowDays = Math.max(1, Math.min(90, Number(days) || 7));
   const windowStart = dayOffset(windowDays);
   const batches = (store?.listBatches?.(500) || []).filter((batch) => String(batch.batch_date || '') >= windowStart);
-  const summaries = batches.map((batch) => shadowSummary(workspaceRoot, batch));
+  const summaries = batches.map((batch) => shadowSummary(workspaceRoot, batch, store));
   const totals = summaries.reduce((acc, item) => {
     for (const key of ['inputCount', 'legacyEventCount', 'shadowEventCount', 'merges', 'splits', 'reviewQueue', 'duplicateCount']) acc[key] += item[key];
     return acc;
@@ -68,7 +68,7 @@ export function buildEventResolutionOperationsMetrics({ store, workspaceRoot, da
 
 export function readEventResolutionReview({ store, workspaceRoot, batch } = {}) {
   if (!batch) return null;
-  const file = path.join(batchTopicsDir(workspaceRoot, batch), 'sources', 'event-resolution-shadow-diff.json');
+  const file = path.join(batchTopicsDir(workspaceRoot, batch, store), 'sources', 'event-resolution-shadow-diff.json');
   const diff = readJson(file) || { differences: { merges: [], splits: [], review_queue: [] } };
   return {
     batchId: batch.id,

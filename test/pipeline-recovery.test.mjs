@@ -133,5 +133,5 @@ test('重新审核路径复用共享标题门禁，并写回与文档类型一�
   assert.match(review, /titleGate\.issue/);
   assert.match(review, /reviewTitleLintName/);
   assert.match(review, /\['标题策略校验', reviewTitleLintName, titleGate\.titleLint\]/);
-  assert.match(review, /documentKind\.startsWith\('daily-'\) \? path\.join\(batchArticlesDir\(workspaceRoot, batch\), 'daily'\)/);
+  assert.match(review, /documentKind\.startsWith\('daily-'\) \? path\.join\(batchArticlesDir\(workspaceRoot, batch, store\), 'daily'\)/);
 });

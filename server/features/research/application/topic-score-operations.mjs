@@ -13,8 +13,8 @@ function dayOffset(days) {
   return date.toISOString().slice(0, 10);
 }
 
-function batchSummary(workspaceRoot, batch) {
-  const file = path.join(batchTopicsDir(workspaceRoot, batch), 'sources', 'score-dual-run.json');
+function batchSummary(workspaceRoot, batch, store) {
+  const file = path.join(batchTopicsDir(workspaceRoot, batch, store), 'sources', 'score-dual-run.json');
   const payload = readJson(file);
   if (!payload?.summary || !Array.isArray(payload.items)) return null;
   const summary = payload.summary;
@@ -42,7 +42,7 @@ export function buildTopicScoreOperationsMetrics({ store, workspaceRoot, days = 
   const windowStart = dayOffset(windowDays);
   const batches = (store?.listBatches?.(500) || [])
     .filter((batch) => String(batch.batch_date || '') >= windowStart)
-    .map((batch) => batchSummary(workspaceRoot, batch))
+    .map((batch) => batchSummary(workspaceRoot, batch, store))
     .filter(Boolean);
   const totals = batches.reduce((acc, item) => {
     for (const key of ['candidateCount', 'legacyDraftableCount', 'currentDraftableCount', 'poolChangedCount', 'rankChangedCount',

@@ -234,7 +234,7 @@ export function seedDemoData(store, { root, assetRoot = root }) {
       experience_required: false,
       brief_status: 'LOCKED',
     });
-    const showcaseDir = candidateArticleDir(root, todayBatch, showcaseCandidate);
+    const showcaseDir = candidateArticleDir(root, todayBatch, showcaseCandidate, store);
     const showcaseImagesDir = path.join(showcaseDir, 'images');
     fs.mkdirSync(showcaseImagesDir, { recursive: true });
     const draftContent = [

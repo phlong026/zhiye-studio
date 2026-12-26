@@ -90,7 +90,7 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
   const daily=documentKind==='daily-final';
   if ((!daily&&(!candidate||candidate.batch_id!==batchId))||(daily&&candidate)) throw new Error('待排版文稿不存在或不属于当前批次');
   const batch = store.getBatch(batchId);
-  const workdir = daily?path.join(batchArticlesDir(workspaceRoot,batch),'daily'):candidateArticleDir(workspaceRoot, batch, candidate);
+  const workdir = daily?path.join(batchArticlesDir(workspaceRoot,batch, store),'daily'):candidateArticleDir(workspaceRoot, batch, candidate, store);
   // 排版产生的派生产物（排版 HTML / 图片就绪文章 / HTML 初稿等）必须归属于当前候选，
   // 否则同一创作记录有多个文章候选时，交付包会按 batch 混在一起。每日早报文章是记录级产物，不绑定候选。
   const addArtifact = (targetStore, targetBatchId, kind, name, filePath, trace = {}) => addArtifactBase(targetStore, targetBatchId, kind, name, filePath, { ...trace, candidateId: daily ? null : candidateId, track: 'article' });

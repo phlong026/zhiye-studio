@@ -256,7 +256,7 @@ export async function handleTaskRoutes({ request, response, pathname, searchPara
       const events = radar?.eventsForRange ? radar.eventsForRange(range.from, range.to, { now }).map(radarEventView) : [];
       const archiveEntries = listDailyBriefBatches(store, 40);
       const history = archiveEntries.map((entry) => {
-        const manifest = entry.source === 'radar' ? readDailySocialManifest(workspaceRoot, entry.batch) : null;
+        const manifest = entry.source === 'radar' ? readDailySocialManifest(workspaceRoot, entry.batch, store) : null;
         return {
           batchId: entry.batchId, date: entry.date, batchType: entry.batch.batch_type, source: entry.source,
           title: entry.hasArticle ? entry.title : (manifest?.publishTitle || manifest?.title || entry.title), batchTitle: entry.batchTitle,
@@ -276,7 +276,7 @@ export async function handleTaskRoutes({ request, response, pathname, searchPara
       }
       const documents = reportBatch ? store.listDocuments(reportBatch.id).filter((item) => item.kind === 'daily-draft' || item.kind === 'daily-final') : [];
       const jobs = reportBatch ? store.listAiRuns(reportBatch.id, 30).filter((job) => job.type === 'daily').slice(0, 5).map(dailyJobView) : [];
-      const socialManifest = reportBatch ? readDailySocialManifest(workspaceRoot, reportBatch) : null;
+      const socialManifest = reportBatch ? readDailySocialManifest(workspaceRoot, reportBatch, store) : null;
       const social = socialManifest ? {
         ...socialManifest,
         htmlUrl: `/api/candidates/${socialManifest.candidateId}/social-cards/files/${encodeURIComponent(socialManifest.html || 'ai-beautified.html')}`,
@@ -339,7 +339,7 @@ export async function handleTaskRoutes({ request, response, pathname, searchPara
       if (fs.existsSync(cardFile)) {
         eventCards = JSON.parse(fs.readFileSync(cardFile, 'utf8'))?.items || [];
         const eligible = batch.hotspots.filter(isResearchEligibleHotspot).filter((item) => isFreshForBatch(item, batch.batch_date, batchMaxAgeHours(batch)));
-        const clusters = loadStableBatchEvents({ workspaceRoot: root, batch, hotspots: eligible });
+        const clusters = loadStableBatchEvents({ store, workspaceRoot: root, batch, hotspots: eligible });
         for (const event of clusters) event.card = eventCards.find((card) => String(card.event_id) === String(event.event_id)) || null;
         focusOptions = dailyFocusOptions(clusters);
       }

@@ -75,3 +75,20 @@ test('批次早报 daily/03-FINAL.md 进入可匹配的文章终稿索引', (t) 
   assert.equal(daily.title, '今天的大厂早报');
   assert.ok(store.listWechatMatchArtifacts().some((item) => item.id === daily.id));
 });
+
+test('文章索引没有文稿关联时不清空已登记产物的批次和候选', t => {
+  const { root, store } = fixture(t);
+  const batch = store.createBatch({ date: '2026-09-12', title: '第一批' });
+  const h = store.addManualHotspot(batch.id, { title: '文章', url: 'https://example.com/1' });
+  const [c] = store.addCandidates(batch.id, [h.id]);
+  const dir = path.join(root, 'articles', batch.batch_date + '-' + c.candidate_id.toLowerCase());
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, '04-draft.md');
+  fs.writeFileSync(file, '# 旧稿');
+  store.upsertArtifact({ batchId: batch.id, candidateId: c.id, kind: '文章初稿', name: '04-draft.md', path: file, size: 8, modifiedAt: new Date().toISOString() });
+  store.createBatch({ date: batch.batch_date, title: '第二批' });
+  assert.equal(indexArticleArtifacts(store, [root]).indexed, 1);
+  const after = store.getArtifactByPath(file);
+  assert.equal(after.batch_id, batch.id);
+  assert.equal(after.candidate_row_id, c.id);
+});

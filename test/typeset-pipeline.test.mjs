@@ -116,6 +116,8 @@ function createTypesetFixture(t, markdown = '# 测试文章\n\n## 一个判断\n
   const store = {
     getCandidate: () => ({ id:1, batch_id:'batch-1', candidate_id:'C01' }),
     getBatch: () => ({ id:'batch-1', batch_date:'2026-07-19' }),
+    canUseLegacyDirectory: (batch, dir, candidate) =>
+      batch.id === 'batch-1' && dir === workdir && candidate.id === 1,
     getDocument: (batchId, candidateId, kind) => kind === 'final' ? { id: 1, batch_id: 'batch-1', candidate_row_id: 1, kind: 'final', title: '测试文章',
       content: markdown, file_path: path.join(workdir, '09-FINAL.md'), status: 'finalized', review_state: 'passed',
       reviewed_content_hash: crypto.createHash('sha256').update(markdown, 'utf8').digest('hex') } : null,

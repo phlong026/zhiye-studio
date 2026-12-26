@@ -56,7 +56,7 @@ function fallbackLegacyClusters(hotspots = []) {
 }
 
 function migrateEventCards({ store, workspaceRoot, batch, shadow }) {
-  const workdir = batchTopicsDir(workspaceRoot, batch);
+  const workdir = batchTopicsDir(workspaceRoot, batch, store);
   const sourcesDir = path.join(workdir, 'sources');
   const cardsPath = path.join(sourcesDir, 'event-cards.json');
   const clustersPath = path.join(sourcesDir, 'event-clusters.json');

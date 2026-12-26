@@ -241,7 +241,7 @@ function serveStatic(request, response, url) {
 }
 
 function batchWorkdir(batch) {
-  return batchTopicsDir(config.workspaceRoot, batch);
+  return batchTopicsDir(config.workspaceRoot, batch, store);
 }
 
 function candidateEventGroups(candidate, contentLimit = 2000) {
@@ -310,11 +310,11 @@ async function createWorkbenchBackup() {
 }
 
 function articleWorkdir(batch, candidate) {
-  return candidateArticleDir(config.workspaceRoot, batch, candidate);
+  return candidateArticleDir(config.workspaceRoot, batch, candidate, store);
 }
 
 function socialCardWorkdir(batch, candidate) {
-  return candidateSocialCardDir(config.workspaceRoot, batch, candidate);
+  return candidateSocialCardDir(config.workspaceRoot, batch, candidate, store);
 }
 
 function socialCardFiles(batch,candidate){const dir=socialCardWorkdir(batch,candidate);const names=['fact-sheet.md','repository-fact-sheet.json','card-plan.json','copy.txt','my-design.html','ai-beautified.html','layout-report.json','delivery-report.json','ai-beautify-report.json','social-card-skill-manifest.json','social-card-stage-executions.json'];const files=names.filter((name)=>fs.existsSync(path.join(dir,name))).map((name)=>({name,path:path.join(dir,name)}));for(const [folder,prefix] of [['output','output/'],['ai-beautified-output','ai-beautified-output/']]){const output=path.join(dir,folder);if(fs.existsSync(output))for(const name of fs.readdirSync(output).filter((name)=>name.toLowerCase().endsWith('.png')).sort())files.push({name:`${prefix}${name}`,path:path.join(output,name)});}return {dir,files};}

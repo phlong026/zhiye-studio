@@ -157,7 +157,7 @@ export function readEventCardsFile(filePath) {
 // 事件卡阶段先解析稳定事件，再按 S... 事件 ID 增量生成或复用事件卡。
 export async function ensureBatchEventCards({ gateway, store, batchId, provider, workspaceRoot, maxAgeHours = 168, regenerate = false, eventIds = null, runId = null, events = null, onProgress = () => {} }) {
   const batch = store.getBatch(batchId); if (!batch) throw new Error('批次不存在');
-  const workdir = batchTopicsDir(workspaceRoot, batch);
+  const workdir = batchTopicsDir(workspaceRoot, batch, store);
   const eventCardsPath = path.join(workdir, 'sources', 'event-cards.json');
   const eligible = batch.hotspots.filter(item => isResearchEligibleHotspot(item))
     .filter((item) => isFreshForBatch(item, batch.batch_date, maxAgeHours));

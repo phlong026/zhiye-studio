@@ -455,6 +455,35 @@ export class Store {
     return this.repositories.content.listAllDocuments();
   }
 
+  workspaceBatches() {
+    return this.db.prepare('SELECT id, batch_date, batch_type FROM batches').all();
+  }
+
+  sharesBatchDate(batch, { includeBreaking = false } = {}) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM batches WHERE batch_date=? AND id<>?
+      AND (? OR batch_type<>'breaking') LIMIT 1`).get(batch.batch_date, batch.id, Number(includeBreaking)));
+  }
+
+  canUseLegacyDirectory(batch, dir, candidate) {
+    const prefix = path.resolve(dir) + path.sep;
+    const owners = this.db.prepare(`
+      SELECT batch_id, candidate_row_id, file_path, 1 AS document FROM documents WHERE instr(file_path, ?) = 1
+      UNION ALL
+      SELECT batch_id, candidate_row_id, file_path, 0 AS document FROM artifacts WHERE instr(file_path, ?) = 1
+    `).all(prefix, prefix);
+    // Rescans of date-only paths used to guess a batch without identifying a
+    // candidate. Such rows cannot grant write access on a shared date.
+    if (owners.some(row => row.batch_id !== batch.id
+      || (candidate && row.candidate_row_id != null && row.candidate_row_id !== candidate.id))) return false;
+    if (!this.sharesBatchDate(batch)) return true;
+    // Event JSON is registered by research jobs, never by the two filesystem
+    // scanners. A date-only Markdown ranking cannot serve as the same proof.
+    const research = path.basename(dir) === batch.batch_date + '-orchestrated';
+    return owners.some(row => row.document || (candidate && row.candidate_row_id === candidate.id)
+      || (research && path.dirname(row.file_path) === path.join(dir, 'sources')
+        && ['event-cards.json', 'event-clusters.json', 'event-cards-stable.json'].includes(path.basename(row.file_path))));
+  }
+
   upsertArtifact(artifact) {
     return this.repositories.content.upsertArtifact(artifact);
   }

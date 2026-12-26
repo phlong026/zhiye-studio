@@ -35,7 +35,7 @@ function applyTitle(markdown,title){const value=String(markdown||'').trim(),safe
 
 export async function runTutorialPipeline({gateway,store,batchId,candidateId,provider,workspaceRoot,snapshotId=null,skillSelection=null,stageSelections=null,articleLength=null,rootRunId=null,workflowRunId=null,onProgress=()=>{},attempts={}}){
   const candidate=store.getCandidate(candidateId);if(!candidate||candidate.batch_id!==batchId)throw new Error('教程项目不存在或不属于当前批次');
-  const batch=store.getBatch(batchId),workdir=candidateArticleDir(workspaceRoot,batch,candidate);
+  const batch=store.getBatch(batchId),workdir=candidateArticleDir(workspaceRoot,batch,candidate, store);
   const factPath=path.join(workdir,'01-tutorial-fact-base.json');
   if(!fs.existsSync(factPath))throw new Error('缺少教程事实基座');
   const fact=JSON.parse(fs.readFileSync(factPath,'utf8'));

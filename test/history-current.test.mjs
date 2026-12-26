@@ -17,7 +17,9 @@ import { focusedCategories } from '../server/features/research/application/resea
 import { tagBatch } from '../server/features/research/llm/tasks.mjs';
 import { executeJianziTool } from '../scripts/agent-integration/tools.mjs';
 import { handleMediaRoutes } from '../server/platform/http/routes/media-routes.mjs';
-import { candidateArticleDir, batchArticlesDir } from '../server/platform/core/workspace-paths.mjs';
+import { deleteBatchPermanently } from '../server/features/batches/index.mjs';
+import { indexArtifacts } from '../server/platform/artifacts/artifact-indexer.mjs';
+import { candidateArticleDir, batchArticlesDir, batchTopicsDir, candidateSocialCardDir } from '../server/platform/core/workspace-paths.mjs';
 import { providerOptions } from '../public/src/core/ui.js';
 import { loadStageSkillControls } from '../public/src/core/skill-selection.js';
 import { APP_VERSION } from '../server/platform/version.mjs';
@@ -391,4 +393,137 @@ test('早报和文章终稿在旧日期目录里均须核对已存在文件的�
   assert.equal((await request(batch.id, null, 'PUT', 'daily-final')).status, 409);
   assert.equal((await request(batch.id, first.id, 'PUT', 'final')).status, 409);
   assert.deepEqual(writes, []);
+});
+
+test('重新扫描不能用同日日期猜测产物归属或重写已登记的候选', async t => {
+  const { root, store, batch, first, request, writes } = draftFixture(t);
+  const other = store.createBatch({ date: batch.batch_date, title: '同日另一批' });
+  store.addHotspots(other.id, 'manual', [{ title: '同号候选' }]);
+  const [next] = store.addCandidates(other.id, store.getBatch(other.id).hotspots.map(h => h.id));
+  const dir = join(root, 'articles', batch.batch_date + '-' + first.candidate_id.toLowerCase());
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, '04-draft.md');
+  writeFileSync(file, '旧稿');
+  indexArtifacts(store, [root]);
+  assert.equal(store.getArtifactByPath(file).batch_id, null);
+  for (const [b, c] of [[batch, first], [other, next]]) {
+    assert.equal((await request(b.id, c.id)).status, 409);
+    assert.equal((await request(b.id, c.id, 'PUT')).status, 409);
+  }
+  const known = { batchId: batch.id, kind: '文章初稿', name: '04-draft.md', path: file, size: 6, modifiedAt: new Date().toISOString() };
+  store.upsertArtifact(known);
+  assert.equal((await request(batch.id, first.id, 'PUT')).status, 409, '旧扫描仅有批次，没有候选');
+  store.upsertArtifact({ ...known, candidateId: first.id });
+  indexArtifacts(store, [root]);
+  const row = store.getArtifactByPath(file);
+  assert.equal(row.batch_id, batch.id);
+  assert.equal(row.candidate_row_id, first.id);
+  assert.equal((await request(batch.id, first.id)).data.content, '旧稿');
+  assert.equal((await request(other.id, next.id, 'PUT')).status, 409);
+  assert.deepEqual(writes, []);
+});
+
+test('同日旧目录的生成入口隔离文章、早报、图文和研判，并兼容单批次', t => {
+  const { root, store, batch, first } = draftFixture(t);
+  const suffix = '-' + first.candidate_id.toLowerCase();
+  const choices = [
+    ['articles', suffix, b => candidateArticleDir(root, b, first, store)],
+    ['articles', '', b => batchArticlesDir(root, b, store)],
+    ['topics', '-orchestrated', b => batchTopicsDir(root, b, store)],
+    ['social-cards', suffix, b => candidateSocialCardDir(root, b, first, store)],
+  ];
+  for (const [type, end, resolve] of choices) {
+    const old = join(root, type, batch.batch_date + end);
+    mkdirSync(old, { recursive: true });
+    assert.equal(resolve(batch), old);
+  }
+  store.createBatch({ date: batch.batch_date, title: '同日另一批', batchType: 'daily' });
+  for (const [type, end, resolve] of choices) assert.equal(resolve(batch), join(root, type, batch.id + end));
+});
+
+test('单一日期只在明确的旧目录下推断，不能收编不存在的其他批次或嵌套路径', t => {
+  const { root, store, batch, first } = draftFixture(t);
+  const suffix = '-' + first.candidate_id.toLowerCase();
+  const files = [batch.batch_date + suffix, batch.batch_date + '-0000000000' + suffix, 'other-' + batch.batch_date];
+  for (const name of files) {
+    const dir = join(root, 'articles', name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '04-draft.md'), name);
+  }
+  indexArtifacts(store, [root]);
+  assert.deepEqual(files.map(n => store.getArtifactByPath(join(root, 'articles', n, '04-draft.md')).batch_id), [batch.id, null, null]);
+});
+
+test('同日突发批次始终使用 ID，不抢占或隔离唯一常规批次的旧目录', t => {
+  const { root, store, batch, first } = draftFixture(t);
+  const dir = join(root, 'articles', batch.batch_date + '-' + first.candidate_id.toLowerCase());
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, '04-draft.md');
+  writeFileSync(file, '常规旧稿');
+  const breaking = store.createBatch({ date: batch.batch_date, title: '突发', batchType: 'breaking' });
+  assert.equal(candidateArticleDir(root, batch, first, store), dir);
+  assert.notEqual(candidateArticleDir(root, breaking, first, store), dir);
+  indexArtifacts(store, [root]);
+  assert.equal(store.getArtifactByPath(file).batch_id, batch.id);
+});
+
+test('同日第二批不会切断第一批已登记的研判事件卡，扫描到的日期榜单不能授权', t => {
+  const { root, store, batch } = draftFixture(t);
+  const dir = join(root, 'topics', batch.batch_date + '-orchestrated');
+  mkdirSync(join(dir, 'sources'), { recursive: true });
+  writeFileSync(join(dir, 'topics-ranked.md'), '# 旧榜单');
+  indexArtifacts(store, [root]);
+  const other = store.createBatch({ date: batch.batch_date, title: '另一批' });
+  assert.notEqual(batchTopicsDir(root, batch, store), dir);
+  const file = join(dir, 'sources', 'event-cards.json');
+  writeFileSync(file, '{}');
+  store.upsertArtifact({ batchId: batch.id, kind: '事件事实卡', name: 'event-cards.json', path: file, size: 2, modifiedAt: new Date().toISOString() });
+  assert.equal(batchTopicsDir(root, batch, store), dir);
+  assert.equal(batchTopicsDir(root, other, store), join(root, 'topics', other.id + '-orchestrated'));
+});
+
+test('删除同日旧稿的原批次再重扫，不给剩下的批次继承、覆盖或清理旧稿', async t => {
+  const { root, store, batch, first, request, writes } = draftFixture(t);
+  const other = store.createBatch({ date: batch.batch_date, title: '同日另一批' });
+  store.addHotspots(other.id, 'manual', [{ title: '同号候选' }]);
+  const [next] = store.addCandidates(other.id, store.getBatch(other.id).hotspots.map(h => h.id));
+  const dir = join(root, 'articles', batch.batch_date + '-' + first.candidate_id.toLowerCase());
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, '04-draft.md');
+  writeFileSync(file, '第一批原稿');
+  store.upsertArtifact({ batchId: batch.id, candidateId: first.id, kind: '文章初稿', name: '04-draft.md',
+    path: file, size: 15, modifiedAt: new Date().toISOString() });
+  store.updateBatch(batch.id, { lifecycle_status: 'archived' });
+  deleteBatchPermanently(root, store, batch.id);
+  assert.equal(store.getArtifactByPath(file).batch_id, null);
+  indexArtifacts(store, [root]);
+  assert.equal(store.getArtifactByPath(file).batch_id, null);
+  assert.notEqual(candidateArticleDir(root, other, next, store), dir);
+  assert.equal((await request(other.id, next.id)).status, 409);
+  assert.equal((await request(other.id, next.id, 'PUT')).status, 409);
+  assert.deepEqual(writes, []);
+  store.updateBatch(other.id, { lifecycle_status: 'archived' });
+  deleteBatchPermanently(root, store, other.id);
+  assert.equal(readFileSync(file, 'utf8'), '第一批原稿');
+});
+
+test('只有数据库文稿而无产物登记的旧文件在原批次删除后也不得被重扫收编', async t => {
+  const { root, store, batch, first, request } = draftFixture(t);
+  const other = store.createBatch({ date: batch.batch_date, title: '同日另一批' });
+  store.addHotspots(other.id, 'manual', [{ title: '同号候选' }]);
+  const [next] = store.addCandidates(other.id, store.getBatch(other.id).hotspots.map(h => h.id));
+  const dir = join(root, 'articles', batch.batch_date + '-' + first.candidate_id.toLowerCase());
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, '04-draft.md');
+  writeFileSync(file, '未登记的原稿');
+  store.saveDocument({ batchId: batch.id, candidateId: first.id, kind: 'draft', content: '未登记的原稿', filePath: file });
+  assert.equal(store.getArtifactByPath(file), null);
+  store.updateBatch(batch.id, { lifecycle_status: 'archived' });
+  deleteBatchPermanently(root, store, batch.id);
+  indexArtifacts(store, [root]);
+  assert.equal(store.getArtifactByPath(file).batch_id, null);
+  assert.notEqual(candidateArticleDir(root, other, next, store), dir);
+  assert.equal((await request(other.id, next.id)).status, 409);
+  assert.equal((await request(other.id, next.id, 'PUT')).status, 409);
+  assert.equal(readFileSync(file, 'utf8'), '未登记的原稿');
 });

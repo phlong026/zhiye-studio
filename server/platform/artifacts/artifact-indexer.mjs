@@ -30,22 +30,38 @@ function walk(root, maxDepth = 5, depth = 0) {
   return files;
 }
 
-function inferBatchId(filePath, batches) {
-  const normalized = filePath.replaceAll('\\', '/').toLowerCase();
-  // 同日多批次的目录按批次 ID 命名、共享日期前缀，必须先按完整批次 ID 匹配，否则文件会串到同日的其他批次。
-  const byId = batches.find((batch) => normalized.includes(String(batch.id).toLowerCase()));
-  if (byId) return byId.id;
-  return batches.find((batch) => normalized.includes(batch.batch_date))?.id ?? null;
+function batchLookup(batches) {
+  const ids = new Map();
+  const dates = new Map();
+  for (const batch of batches) {
+    ids.set(batch.id.toLowerCase(), batch.id);
+    if (batch.batch_type === 'breaking') continue;
+    const date = batch.batch_date;
+    dates.set(date, dates.has(date) ? null : batch.id);
+  }
+  return file => {
+    const segments = path.dirname(file).split(path.sep).reverse();
+    for (const segment of segments) {
+      const name = segment.toLowerCase();
+      if (ids.has(name)) return ids.get(name);
+      const key = name.replace(/-(?:orchestrated|[cs][0-9]+)$/, '');
+      if (ids.has(key)) return ids.get(key);
+      if (dates.has(key)) return dates.get(key);
+    }
+    return null;
+  };
 }
 
 export function indexArtifacts(store, roots) {
-  const batches = store.listBatches(1000);
+  const inferBatchId = batchLookup(store.workspaceBatches());
   let indexed = 0;
   for (const root of [...new Set(roots.map((item) => path.resolve(item)))]) {
     for (const filePath of walk(root)) {
       const stat = fs.statSync(filePath);
+      const registered = store.getArtifactByPath(filePath);
       store.upsertArtifact({
-        batchId: inferBatchId(filePath, batches),
+        // A NULL owner can be the retained evidence of a deleted batch.
+        batchId: registered ? registered.batch_id : inferBatchId(filePath),
         kind: known.get(path.basename(filePath)) ?? '其它',
         name: path.basename(filePath),
         path: filePath,

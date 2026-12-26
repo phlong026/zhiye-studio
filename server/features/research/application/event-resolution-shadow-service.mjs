@@ -12,7 +12,7 @@ export function loadShadowHistory({ store, workspaceRoot, currentBatchId, limit 
   const events = new Map();
   for (const batch of batches) {
     if (!batch?.id || batch.id === currentBatchId) continue;
-    const file = path.join(batchTopicsDir(workspaceRoot, batch), 'sources', 'event-resolution-shadow.json');
+    const file = path.join(batchTopicsDir(workspaceRoot, batch, store), 'sources', 'event-resolution-shadow.json');
     const payload = readJson(file);
     for (const event of payload?.events || []) {
       if (!event.event_id || events.has(event.event_id)) continue;

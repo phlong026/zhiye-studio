@@ -811,7 +811,7 @@ export async function runResearchPipeline({ gateway, store, batchId, provider, w
   if(!eligibleHotspots.length) throw new Error('当前批次没有处于有效时间窗口内的热点');
   const missing = eligibleHotspots.filter((item) => !tagsOf(item).eventKey || !tagsOf(item).preScores).length;
   if (missing) throw new Error(`仍有 ${missing} 条热点缺少完整语义标注，请先执行“打标”`);
-  const workdir = batchTopicsDir(workspaceRoot, batch);
+  const workdir = batchTopicsDir(workspaceRoot, batch, store);
   const sourcesDir = path.join(workdir, 'sources');
   onProgress('第 1 阶段：事实研究｜冻结账号上下文与作者资产');
   const account = accountSnapshot(workspaceRoot);

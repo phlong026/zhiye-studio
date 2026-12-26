@@ -178,7 +178,7 @@ function buildPreflightContext({
     classification,
   });
   const currentFingerprint = fingerprint(input);
-  const workdir = candidateArticleDir(workspaceRoot, store.getBatch(effectiveBatchId), candidate);
+  const workdir = candidateArticleDir(workspaceRoot, store.getBatch(effectiveBatchId), candidate, store);
   return {
     store,
     candidate,
