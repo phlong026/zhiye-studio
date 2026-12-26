@@ -2,13 +2,14 @@ function plainSummary(value) {
   return String(value || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
 }
 
-function socialCandidatePresentation(rawJson, factSheet, socialScore) {
-  let raw = {}; try { raw = JSON.parse(rawJson || '{}'); } catch {}
+function socialCandidatePresentation(candidate, factSheet) {
+  let raw = {}; try { raw = JSON.parse(candidate.hotspot_raw_json || '{}'); } catch {}
   let facts = {}; try { facts = JSON.parse(factSheet?.data_json || '{}'); } catch {}
-  const eventProfile = socialScore?.score?.scoreProfile === 'event';
-  const scoreModel = socialScore?.score?.scoreModel || '';
+  const score = candidate.social_score?.score || {};
+  const eventProfile = score.scoreProfile === 'event';
+  const scoreModel = score.scoreModel || '';
   const description = plainSummary(raw.aiTags?.relevanceReason);
-  const reasons = []; const channels = raw.discoveryChannels || []; const score = socialScore?.score || {};
+  const reasons = []; const channels = raw.discoveryChannels || [];
   if (scoreModel === 'creative-v1') {
     const dimensions = score.dimensions && typeof score.dimensions === 'object' ? score.dimensions : score;
     if (Number(dimensions.reader_value) >= 70) reasons.push('读者价值明确');
@@ -26,7 +27,7 @@ function socialCandidatePresentation(rawJson, factSheet, socialScore) {
     return { repository_description: description, social_selection_reason: reasons.slice(0, 4).join(' · ') || '突发事件图文' };
   }
   if (scoreModel === 'g_social-v1') {
-    const label = String(socialScore?.score?.materialType || candidate.material_type || candidate.editorial_category || '事件图文');
+    const label = String(score.materialType || candidate.material_type || candidate.editorial_category || '事件图文');
     const reasons = [label, Number(score.factSupport) >= 60 ? '事实支撑充分' : null, Number(score.visualPotential) >= 60 ? '适合图文表达' : null,
       Number(score.readerValue) >= 45 ? '读者价值明确' : null, Number(score.productionReadiness) >= 60 ? '生产资料较完整' : null,
       score.qualificationReason && score.qualificationStatus !== 'auto_eligible' ? score.qualificationReason : null].filter(Boolean);
@@ -108,8 +109,8 @@ export class CandidateQueryService {
       if (breakingArticle) candidate.breaking_score = breakingArticleScore(candidate);
       if (normalizedTrack === 'social_cards') {
         candidate.social_score = this.repositories.socialCandidates.getScore(candidate.id);
-        Object.assign(candidate, socialCandidatePresentation(candidate.hotspot_raw_json,
-          this.repositories.socialCandidates.getFactSheet(candidate.id), candidate.social_score));
+        Object.assign(candidate, socialCandidatePresentation(candidate,
+          this.repositories.socialCandidates.getFactSheet(candidate.id)));
       }
       return candidate;
     });
@@ -157,8 +158,8 @@ export class CandidateQueryService {
       if (breakingArticle) candidate.breaking_score = breakingArticleScore(candidate);
       if (normalizedTrack === 'social_cards') {
         candidate.social_score = candidate.social_score_json == null ? null : { score: parseObject(candidate.social_score_json) };
-        Object.assign(candidate, socialCandidatePresentation(candidate.hotspot_raw_json,
-          candidate.fact_sheet_json == null ? null : { data_json: candidate.fact_sheet_json }, candidate.social_score));
+        Object.assign(candidate, socialCandidatePresentation(candidate,
+          candidate.fact_sheet_json == null ? null : { data_json: candidate.fact_sheet_json }));
       }
       delete candidate.hotspot_raw_json;
       delete candidate.fact_sheet_json;
@@ -181,8 +182,7 @@ export class CandidateQueryService {
     candidate.repository_fact_sheet = this.repositories.socialCandidates.getFactSheet(id);
     candidate.social_score = this.repositories.socialCandidates.getScore(id);
     candidate.materials = candidate.hotspot_id ? this.repositories.hotspots.listMaterials(candidate.hotspot_id) : [];
-    Object.assign(candidate, socialCandidatePresentation(candidate.hotspot_raw_json,
-      candidate.repository_fact_sheet, candidate.social_score));
+    Object.assign(candidate, socialCandidatePresentation(candidate, candidate.repository_fact_sheet));
     candidate.messages = this.repositories.editorial.listMessages(id);
     if (candidate.composite) {
       candidate.hotspots = this.repositories.candidates.hotspots(candidate.id);
