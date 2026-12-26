@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../server/platform/core/config.mjs';
 import { normalizeRssHubLifecycleConfig } from '../plugins/rsshub/collector.mjs';
 import { inspectSetup } from '../scripts/runtime/setup.mjs';
+
+const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 
 test('RSSHub 生命周期路径相对项目根目录解析', () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'newsroom-rsshub-config-'));
@@ -34,7 +37,6 @@ test('环境检测和安装引导使用 config.local.json 中的 RSSHub 自定�
 });
 
 test('RSSHub 启停脚本默认读取 config.local.json 的路径、PID 和端口', () => {
-  const projectRoot=path.resolve(path.dirname(new URL(import.meta.url).pathname.slice(1)),'..');
   const startScript = fs.readFileSync(path.join(projectRoot, 'scripts', 'runtime', 'rsshub-start.ps1'), 'utf8');
   const stopScript = fs.readFileSync(path.join(projectRoot, 'scripts', 'runtime', 'rsshub-stop.ps1'), 'utf8');
 
@@ -97,8 +99,33 @@ test('Windows 桌面版将斜杠形式的 RSSHub 脚本相对路径解析到资�
   }
 });
 
+test('桌面版仅对内置 RSSHub 脚本使用资源根目录的路径格式', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'newsroom-rsshub-paths-'));
+  const previous = { desktop: process.env.WORKBENCH_DESKTOP, resource: process.env.WORKBENCH_RESOURCE_ROOT };
+  try {
+    fs.writeFileSync(path.join(root, 'config.local.json'), JSON.stringify({ rsshub: { stopScript: 'custom/stop.ps1' } }));
+    process.env.WORKBENCH_DESKTOP = '1';
+    const nativeRoot = path.join(root, '应用 资源');
+    for (const [resourceRoot, expectedStart] of [
+      [nativeRoot, path.join(nativeRoot, 'scripts', 'runtime', 'rsshub-start.ps1')],
+      ['D:/应用 资源', 'D:\\应用 资源\\scripts\\runtime\\rsshub-start.ps1'],
+      ['\\\\server\\share\\app', '\\\\server\\share\\app\\scripts\\runtime\\rsshub-start.ps1'],
+    ]) {
+      process.env.WORKBENCH_RESOURCE_ROOT = resourceRoot;
+      const { rsshub } = loadConfig(root);
+      assert.equal(rsshub.startScript, expectedStart);
+      assert.equal(rsshub.stopScript, path.join(root, 'custom', 'stop.ps1'));
+      assert.equal(rsshub.rootDir, path.join(root, 'RSSHub'));
+      assert.equal(rsshub.pidFile, path.join(root, 'data', 'rsshub.pid'));
+    }
+  } finally {
+    if (previous.desktop === undefined) delete process.env.WORKBENCH_DESKTOP; else process.env.WORKBENCH_DESKTOP = previous.desktop;
+    if (previous.resource === undefined) delete process.env.WORKBENCH_RESOURCE_ROOT; else process.env.WORKBENCH_RESOURCE_ROOT = previous.resource;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('RSSHub 启停脚本不依赖 OpenClaw 或机器绝对路径', () => {
-  const projectRoot=path.resolve(path.dirname(new URL(import.meta.url).pathname.slice(1)),'..');
   const start=fs.readFileSync(path.join(projectRoot,'scripts','runtime','rsshub-start.ps1'),'utf8');
   const stop=fs.readFileSync(path.join(projectRoot,'scripts','runtime','rsshub-stop.ps1'),'utf8');
   const installer=fs.readFileSync(path.join(projectRoot,'server','platform','integrations','rsshub-installer.mjs'),'utf8');
@@ -121,7 +148,6 @@ test('RSSHub 启停脚本不依赖 OpenClaw 或机器绝对路径', () => {
 });
 
 test('RSSHub 安装器先解析依赖管理器再检查其存在', () => {
-  const projectRoot=path.resolve(path.dirname(new URL(import.meta.url).pathname.slice(1)),'..');
   const installer=fs.readFileSync(path.join(projectRoot,'server','platform','integrations','rsshub-installer.mjs'),'utf8');
   const managerDeclaration=installer.indexOf('const manager = pnpm || npm;');
   const managerGuard=installer.indexOf('if (!manager)');

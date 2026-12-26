@@ -183,7 +183,7 @@ export function loadConfig(root = process.cwd(), options = {}) {
     ?path.resolve(requestedWorkspaceRoot)
     :path.resolve(configRoot,requestedWorkspaceRoot);
   config.contentRoots=(config.contentRoots||[]).map((value)=>path.isAbsolute(value)?value:path.resolve(configRoot,value));
-  const resourceRoot = path.resolve(process.env.WORKBENCH_RESOURCE_ROOT || root);
+  const resourceRoot = process.env.WORKBENCH_RESOURCE_ROOT || root;
   for(const key of ['rootDir','startScript','stopScript','pidFile']){
     const value=config.rsshub?.[key];
     if(!value)continue;
@@ -202,7 +202,13 @@ export function loadConfig(root = process.cwd(), options = {}) {
     const useResourceRoot = (key === 'startScript' || key === 'stopScript')
       && process.env.WORKBENCH_DESKTOP === '1'
       && normalizedForComparison.startsWith(resourceScriptPrefix);
-    config.rsshub[key]=path.isAbsolute(normalized)?normalized:path.resolve(useResourceRoot ? resourceRoot : configRoot,normalized);
+    if (useResourceRoot) {
+      // 在非 Windows 主机上读取桌面配置时，也保留盘符和 UNC 资源根的语义。
+      const resourcePath = !path.isAbsolute(resourceRoot) && path.win32.isAbsolute(resourceRoot) ? path.win32 : path;
+      config.rsshub[key] = resourcePath.resolve(resourceRoot, normalized);
+    } else {
+      config.rsshub[key] = path.isAbsolute(normalized) ? normalized : path.resolve(configRoot, normalized);
+    }
   }
   const envPort=Number(process.env.WORKBENCH_PORT);
   if(Number.isInteger(envPort)&&envPort>0&&envPort<65536)config.port=envPort;
