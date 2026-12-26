@@ -12,9 +12,22 @@ import { createRequestHarnessGateway } from '../../skills/pipeline-runtime.mjs';
 import { resolveStableBatchEvents } from '../../../features/research/application/stable-event-service.mjs';
 import { tagsOf } from '../../../features/research/domain/hotspot-clustering.mjs';
 import { computeFinalScore, TOPIC_SCORING_FORMULA_VERSION } from '../../../shared/domain/topic-scoring.mjs';
+import { normalizeDailyRange, radarEventView, radarNewsItem, radarDailyFocus, ensureDailyReportBatch, listDailyBriefBatches, dailyJobView, shanghaiDate } from '../../../features/articles/application/radar-daily.mjs';
+import { readDailySocialManifest } from '../../../features/articles/application/daily-social-pipeline.mjs';
+import { ensureBatchRadarEvidence } from '../../../features/collection/application/radar-evidence-batch.mjs';
 
-export async function handleTaskRoutes({ request, response, pathname, searchParams, store, body, json, aiJobs, jobs, models, root, config,
+export async function handleTaskRoutes({ request, response, pathname, searchParams, store, body, json, aiJobs, jobs, models, root, config, radar,
   batchWorkdir, batchMaxAgeHours }) {
+  const workspaceRoot = config?.workspaceRoot || root || process.cwd();
+  // Historical collection batches remain readable. New research runs use radar handoff.
+  const legacyRun = pathname.match(/^\/api\/batches\/([^/]+)\/ai\/(tag|research|auto|event-cards)$/);
+  if (legacyRun && request.method === 'POST') {
+    const batch = store.getBatch(decodeURIComponent(legacyRun[1]));
+    if (batch && batch.batch_type === 'regular' && batch.curation_mode !== 'radar' && batch.hotspots?.length) {
+      return respond(json, response, 410, { code: 'LEGACY_BATCH_FLOW_RETIRED',
+        error: '旧采集批次已停止生成研判。请从热点雷达选择事件建立创作记录，历史产物仍可查看。' });
+    }
+  }
   const externalStageMatch = pathname.match(/^\/api\/batches\/([^/]+)\/external\/research-stage\/(prepare|submit)$/);
   if (externalStageMatch && request.method === 'POST') {
     const batchId = decodeURIComponent(externalStageMatch[1]);
@@ -26,6 +39,14 @@ export async function handleTaskRoutes({ request, response, pathname, searchPara
       return respond(json, response, 400, { error: '提交阶段结果须提供 taskId 和 output' });
     }
     try {
+      // Freeze evidence before the first task is issued. Later submissions reuse the ledger.
+      if (externalStageMatch[2] === 'prepare' && batch.curation_mode === 'radar'
+        && config?.radarEvidence?.enabled) {
+        const ledgerPath = path.join(batchWorkdir(batch), 'sources', 'external-research-stage-results.json');
+        if (input.reset === true || !fs.existsSync(ledgerPath)) {
+          await ensureBatchRadarEvidence({ store, config, batchId, now: Date.now(), root: workspaceRoot });
+        }
+      }
       const result = await advanceExternalResearch({ store, batchId, workspaceRoot: config.workspaceRoot,
         maxAgeHours: batchMaxAgeHours(batch), ...(externalStageMatch[2] === 'submit'
           ? { taskId: input.taskId, output: input.output } : { reset: input.reset === true }) });
@@ -228,6 +249,86 @@ export async function handleTaskRoutes({ request, response, pathname, searchPara
     const blocked=pipelineFailureGate(batchId,['collect','tag'],'生成事件卡');if(blocked)return respond(json,response,409,blocked);
     return respond(json, response, 202, aiJobs.start({ batchId, provider: input.provider, type: 'event-cards', force: Boolean(input.force) }));
   }
+  if (pathname === '/api/daily' && request.method === 'GET') {
+    try {
+      const now = Date.now();
+      const range = normalizeDailyRange({ from: searchParams.get('from'), to: searchParams.get('to'), preset: searchParams.get('preset') }, now);
+      const events = radar?.eventsForRange ? radar.eventsForRange(range.from, range.to, { now }).map(radarEventView) : [];
+      const archiveEntries = listDailyBriefBatches(store, 40);
+      const history = archiveEntries.map((entry) => {
+        const manifest = entry.source === 'radar' ? readDailySocialManifest(workspaceRoot, entry.batch) : null;
+        return {
+          batchId: entry.batchId, date: entry.date, batchType: entry.batch.batch_type, source: entry.source,
+          title: entry.hasArticle ? entry.title : (manifest?.publishTitle || manifest?.title || entry.title), batchTitle: entry.batchTitle,
+          hasArticle: entry.hasArticle, hasSocial: Boolean(manifest), socialTitle: manifest?.publishTitle || manifest?.title || '',
+          updatedAt: entry.updatedAt,
+        };
+      }).filter((item) => item.source === 'batch' || item.hasArticle || item.hasSocial);
+      const latestBatchId = history[0]?.batchId || null;
+      const requestedBatchId = String(searchParams.get('batchId') || '').trim();
+      let reportBatch = null;
+      if (requestedBatchId) {
+        const entry = archiveEntries.find((item) => item.batchId === requestedBatchId);
+        if (!entry || !history.some((item) => item.batchId === requestedBatchId)) return respond(json, response, 404, { error: '往期早报不存在或已不可读取' });
+        reportBatch = entry.batch;
+      } else {
+        reportBatch = archiveEntries.find((item) => item.batchId === latestBatchId)?.batch || null;
+      }
+      const documents = reportBatch ? store.listDocuments(reportBatch.id).filter((item) => item.kind === 'daily-draft' || item.kind === 'daily-final') : [];
+      const jobs = reportBatch ? store.listAiRuns(reportBatch.id, 30).filter((job) => job.type === 'daily').slice(0, 5).map(dailyJobView) : [];
+      const socialManifest = reportBatch ? readDailySocialManifest(workspaceRoot, reportBatch) : null;
+      const social = socialManifest ? {
+        ...socialManifest,
+        htmlUrl: `/api/candidates/${socialManifest.candidateId}/social-cards/files/${encodeURIComponent(socialManifest.html || 'ai-beautified.html')}`,
+        zipUrl: `/api/candidates/${socialManifest.candidateId}/social-cards/download`,
+        detailUrl: `/api/candidates/${socialManifest.candidateId}/social-cards`,
+        images: socialManifest.images.map((image) => {
+          const relative = `${socialManifest.imageDir || 'ai-beautified-output'}/${image.name}`;
+          const url = `/api/candidates/${socialManifest.candidateId}/social-cards/files/${encodeURIComponent(relative)}`;
+          return { ...image, url: `${url}?v=${encodeURIComponent(socialManifest.generatedAt || '')}`, downloadUrl: `${url}?download=1` };
+        }),
+      } : null;
+      return respond(json, response, 200, {
+        range, events,
+        batch: reportBatch ? { id: reportBatch.id, title: reportBatch.title, batchDate: reportBatch.batch_date, batchType: reportBatch.batch_type, lifecycleStatus: reportBatch.lifecycle_status } : null,
+        documents, jobs, social,
+        latestBatchId, history,
+        archive: reportBatch ? { isPast: reportBatch.id !== latestBatchId, source: reportBatch.batch_type === 'daily' ? 'radar' : 'batch' } : null,
+      });
+    } catch (error) { return respond(json, response, 400, { error: error.message }); }
+  }
+  if (pathname === '/api/daily' && request.method === 'POST') {
+    try {
+      const input = await body(request);
+      if (input.outputKind != null && !['article', 'social'].includes(String(input.outputKind))) {
+        return respond(json, response, 400, { error: '早报形式仅支持 article 或 social' });
+      }
+      const outputKind = input.outputKind === 'social' ? 'social' : 'article';
+      const now = Date.now();
+      const range = normalizeDailyRange({ from: input.from, to: input.to, preset: input.preset }, now);
+      const ids = [...new Set((Array.isArray(input.eventIds) ? input.eventIds : []).map(String).filter(Boolean))];
+      if (ids.length < 2) return respond(json, response, 400, { error: '请至少选择 2 个热点事件' });
+      if (ids.length > 12) return respond(json, response, 400, { error: '单次早报最多选择 12 个热点事件' });
+      const events = radar?.eventsForRange ? radar.eventsForRange(range.from, range.to, { now }) : [];
+      const byId = new Map(events.map((event) => [String(event.id), event]));
+      const selected = ids.map((id) => byId.get(id)).filter(Boolean);
+      if (selected.length !== ids.length) return respond(json, response, 409, { error: '部分所选事件已不在当前时间范围，或事件卡已失效，请刷新后重选' });
+      const newsItems = selected.map(radarNewsItem);
+      const focus = radarDailyFocus(selected, range);
+      const reportDate = /^\d{4}-\d{2}-\d{2}$/.test(String(input.date || '')) ? String(input.date) : shanghaiDate(now);
+      const reportBatch = ensureDailyReportBatch(store, reportDate);
+      const requestedStages = input.stageSkills && typeof input.stageSkills === 'object' ? input.stageSkills : {};
+      const hasExplicitStages = Object.values(requestedStages).some((value) => String(value || '').trim());
+      const previousSnapshot = outputKind === 'article' && !(input.useLatestSkill === true || hasExplicitStages) ? store.findLatestGenerationSnapshot({ batchId: reportBatch.id, candidateId: null, purposes: ['daily'] }) : null;
+      const stageSelections = outputKind === 'article' ? (previousSnapshot ? null : await resolveArticleStageSkills({ workspaceRoot: root, entryPoint: 'batch-daily', requested: requestedStages })) : null;
+      const retryFocuses = selected.map((event) => ({ dimension: 'event', key: String(event.id), label: event.title || '', from: range.from, to: range.to }));
+      const job = aiJobs.start({
+        batchId: reportBatch.id, provider: previousSnapshot ? null : input.provider, type: 'daily', snapshotId: previousSnapshot?.id || null,
+        stageSelections, focuses: retryFocuses, source: 'radar', sourceEvents: newsItems, sourceFocus: focus, sourceRange: range, outputKind,
+      });
+      return respond(json, response, 202, { ...job, outputKind, batch: { id: reportBatch.id, title: reportBatch.title, batchDate: reportBatch.batch_date, batchType: reportBatch.batch_type }, range });
+    } catch (error) { return respond(json, response, 400, { error: error.message }); }
+  }
   const dailyMatch = pathname.match(/^\/api\/batches\/([^/]+)\/daily$/);
   if (dailyMatch && request.method === 'GET') {
     const batchId = decodeURIComponent(dailyMatch[1]); const batch = store.getBatch(batchId);
@@ -246,7 +347,7 @@ export async function handleTaskRoutes({ request, response, pathname, searchPara
     const documents = store.listDocuments(batchId).filter((item) => item.kind === 'daily-draft' || item.kind === 'daily-final');
     const jobs = store.listAiRuns(batchId, 30).filter((job) => job.type === 'daily').slice(0, 5).map((job) => {
       let focuses = []; try { const parsed = JSON.parse(job.result_json || '{}'); if (Array.isArray(parsed.focuses)) focuses = parsed.focuses; } catch {}
-      return { id: job.id, status: job.status, progress: job.progress, error: job.error, provider: job.provider, focuses, createdAt: job.created_at, updatedAt: job.updated_at };
+      return { id: job.id, status: job.status, progress: job.progress, error: job.error, failure: job.failure || null, provider: job.provider, focuses, createdAt: job.created_at, updatedAt: job.updated_at };
     });
     return respond(json, response, 200, { batch: { id: batch.id, title: batch.title, batchDate: batch.batch_date, batchType: batch.batch_type }, eventCards, focusOptions, documents, jobs });
   }

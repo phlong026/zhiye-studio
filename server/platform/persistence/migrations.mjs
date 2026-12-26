@@ -2,7 +2,7 @@ import { applyWorkbenchSchema } from './workbench-schema.mjs';
 import { applyAgentHarnessSchema } from './agent-harness-schema.mjs';
 export { applyWorkbenchSchema };
 
-export const WORKBENCH_SCHEMA_VERSION = 48;
+export const WORKBENCH_SCHEMA_VERSION = 62;
 
 export function runDatabaseMigrations(db, migrateSchema) {
   if (!db || typeof db.exec !== 'function') throw new TypeError('数据库连接无效');
@@ -896,6 +896,333 @@ export function runDatabaseMigrations(db, migrateSchema) {
       const columns = new Set(db.prepare('PRAGMA table_info(card_editorial_sessions)').all().map((column) => column.name));
       if (!columns.has('visual_paradigm_json')) db.exec("ALTER TABLE card_editorial_sessions ADD COLUMN visual_paradigm_json TEXT NOT NULL DEFAULT '{}'");
       db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(48,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=49').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const columns = new Set(db.prepare('PRAGMA table_info(content_feedback_snapshots)').all().map((column) => column.name));
+      if (!columns.has('account_scope_json')) db.exec("ALTER TABLE content_feedback_snapshots ADD COLUMN account_scope_json TEXT NOT NULL DEFAULT '{}'");
+      if (!columns.has('account_baseline_json')) db.exec("ALTER TABLE content_feedback_snapshots ADD COLUMN account_baseline_json TEXT NOT NULL DEFAULT '{}'");
+      if (!columns.has('experiment_suggestions_json')) db.exec("ALTER TABLE content_feedback_snapshots ADD COLUMN experiment_suggestions_json TEXT NOT NULL DEFAULT '{}'");
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(49,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=50').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const documentColumns = new Set(db.prepare('PRAGMA table_info(documents)').all().map((column) => column.name));
+      if (!documentColumns.has('review_acknowledgement_json')) db.exec("ALTER TABLE documents ADD COLUMN review_acknowledgement_json TEXT NOT NULL DEFAULT '{}'");
+      const aiRunColumns = new Set(db.prepare('PRAGMA table_info(ai_runs)').all().map((column) => column.name));
+      if (!aiRunColumns.has('failure_json')) db.exec("ALTER TABLE ai_runs ADD COLUMN failure_json TEXT NOT NULL DEFAULT '{}'");
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(50,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=51').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Radar discovery is additive to the batch production schema. Keep its
+      // durable state in SQLite so workspace backups and restores carry it too.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radar_items(
+          id INTEGER PRIMARY KEY, url TEXT UNIQUE NOT NULL, title TEXT NOT NULL, summary TEXT,
+          published INTEGER, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL,
+          picked INTEGER NOT NULL DEFAULT 0, role_override TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS radar_origins(
+          item_id INTEGER REFERENCES radar_items(id) ON DELETE CASCADE, source TEXT, label TEXT,
+          PRIMARY KEY(item_id,source));
+        CREATE TABLE IF NOT EXISTS radar_judgment(
+          id INTEGER PRIMARY KEY CHECK(id=1), digest TEXT, judged INTEGER, size INTEGER, groups_json TEXT);
+        CREATE TABLE IF NOT EXISTS radar_hn(
+          item_id INTEGER PRIMARY KEY REFERENCES radar_items(id) ON DELETE CASCADE,
+          story TEXT NOT NULL, points INTEGER NOT NULL, comments INTEGER NOT NULL, observed INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS radar_schedule(
+          source TEXT PRIMARY KEY, minutes INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+          checked INTEGER, added INTEGER DEFAULT 0, error TEXT DEFAULT '');
+        CREATE INDEX IF NOT EXISTS radar_time ON radar_items(coalesce(published,first_seen) DESC,id DESC);
+        CREATE TABLE IF NOT EXISTS radar_runs(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, started INTEGER NOT NULL,
+          finished INTEGER NOT NULL, duration_ms INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+          added INTEGER NOT NULL DEFAULT 0, fetched INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS radar_runs_source_time ON radar_runs(source,finished DESC);
+        CREATE TABLE IF NOT EXISTS radar_heat(
+          event_id TEXT NOT NULL, observed INTEGER NOT NULL, score INTEGER NOT NULL,
+          points INTEGER NOT NULL DEFAULT 0, comments INTEGER NOT NULL DEFAULT 0,
+          items INTEGER NOT NULL DEFAULT 0, platforms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(event_id,observed));
+        CREATE INDEX IF NOT EXISTS radar_heat_time ON radar_heat(observed DESC);
+        CREATE TABLE IF NOT EXISTS radar_value(
+          event_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, score INTEGER NOT NULL,
+          dimensions_json TEXT NOT NULL DEFAULT '{}', category TEXT NOT NULL DEFAULT '未分类',
+          format TEXT NOT NULL DEFAULT '文章或图文', reason TEXT NOT NULL DEFAULT '', evaluated_at INTEGER NOT NULL,
+          event_digest TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS radar_topics(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL, title TEXT NOT NULL,
+          thesis TEXT NOT NULL DEFAULT '', angle TEXT NOT NULL DEFAULT '', reader_benefit TEXT NOT NULL DEFAULT '',
+          format TEXT NOT NULL DEFAULT '文章或图文', score INTEGER NOT NULL DEFAULT 0, reason TEXT NOT NULL DEFAULT '',
+          item_ids_json TEXT NOT NULL DEFAULT '[]', selected INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(event_id,title));
+        CREATE INDEX IF NOT EXISTS radar_topics_event ON radar_topics(event_id);
+        CREATE TABLE IF NOT EXISTS radar_follows(
+          event_id TEXT PRIMARY KEY, followed_at INTEGER NOT NULL,
+          seen_ids TEXT NOT NULL DEFAULT '[]', checked INTEGER);
+        CREATE TABLE IF NOT EXISTS radar_event_links(
+          event_id TEXT NOT NULL, batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+          created_at INTEGER NOT NULL, PRIMARY KEY(event_id,batch_id));
+        CREATE INDEX IF NOT EXISTS radar_links_batch ON radar_event_links(batch_id);
+        CREATE TABLE IF NOT EXISTS radar_feedback(
+          event_id TEXT PRIMARY KEY, verdict TEXT NOT NULL CHECK(verdict IN ('useful','not_interested')),
+          reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS radar_ai_calls(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, purpose TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS radar_ai_calls_time ON radar_ai_calls(created_at);
+      `);
+      const ensureRadarColumns = (table, definitions) => {
+        const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name));
+        for (const [name, definition] of Object.entries(definitions)) {
+          if (!existing.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+        }
+      };
+      ensureRadarColumns('radar_items', { role_override: "TEXT NOT NULL DEFAULT ''" });
+      ensureRadarColumns('radar_schedule', {
+        label: 'TEXT', type: 'TEXT', mode: "TEXT NOT NULL DEFAULT 'manual'", role: "TEXT NOT NULL DEFAULT 'mixed'",
+        adaptive: 'INTEGER NOT NULL DEFAULT 0', scanned: 'INTEGER NOT NULL DEFAULT 0',
+        duration_ms: 'INTEGER NOT NULL DEFAULT 0', adapted_at: 'INTEGER', created_at: 'INTEGER',
+      });
+      // Existing explicit intervals were fixed cadences. Keep them fixed; new
+      // auto-mode sources opt into adaptive cadence with adaptive=1.
+      db.exec("UPDATE radar_schedule SET mode='auto' WHERE minutes>0 AND mode='manual' AND adaptive=0");
+      // Role is new in v51. Give pre-existing rows the same defaults the UI
+      // uses instead of leaving them on the neutral column default.
+      db.exec(`UPDATE radar_schedule SET role='heat'
+        WHERE role='mixed' AND (source IN ('radar:hn','radar:hn-front') OR source LIKE 'reddit:%' OR source LIKE 'x:%');
+        UPDATE radar_schedule SET role='fact' WHERE role='mixed' AND source LIKE 'direct:%';
+        UPDATE radar_schedule SET role='heat' WHERE role='fact' AND source LIKE 'direct:%hnrss.org%';
+        UPDATE radar_schedule SET role='opinion' WHERE role='mixed' AND source LIKE 'wechat:%';`);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(51,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=52').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Durable producer/consumer queue for automatic radar grouping and value
+      // evaluation. At most one waiting job of each kind is coalesced; a job
+      // already running may be followed by one fresh queued job for new input.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radar_inference_jobs(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL CHECK(kind IN ('analyze','evaluate')),
+          reason TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','running','completed','failed')),
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          available_at INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          started_at INTEGER,
+          finished_at INTEGER,
+          error TEXT NOT NULL DEFAULT '',
+          result_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS radar_inference_jobs_claim ON radar_inference_jobs(status,available_at,id);
+        CREATE UNIQUE INDEX IF NOT EXISTS radar_inference_jobs_one_queued ON radar_inference_jobs(kind) WHERE status='queued';
+      `);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(52,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=53').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Curated creation batches import user-selected radar topics. They reuse
+      // the regular tagging/event-card/discussion-research pipeline while
+      // bypassing source collection and Top-K selection.
+      const columns = new Set(db.prepare('PRAGMA table_info(batches)').all().map((column) => column.name));
+      if (!columns.has('curation_mode')) db.exec("ALTER TABLE batches ADD COLUMN curation_mode TEXT NOT NULL DEFAULT ''");
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(53,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=54').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Phase-one radar catalog: bounded recent-event tags and incrementally
+      // refreshed event cards. Rows are keyed by the current radar event id;
+      // fingerprints make repeated analyze passes cache-only.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radar_event_tags(
+          event_id TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          tags_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'ready',
+          error TEXT NOT NULL DEFAULT '',
+          generated_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS radar_event_cards(
+          event_id TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          card_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'ready',
+          error TEXT NOT NULL DEFAULT '',
+          generated_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(54,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=55').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Phase-two radar event lineage and versioned event cards. Snapshot IDs
+      // are ephemeral; canonical identities survive renames/merges, and every
+      // card revision stores evidence membership and change kind.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radar_event_lineage_snapshots(
+          event_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL, item_ids_json TEXT NOT NULL DEFAULT '[]',
+          title TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS radar_event_identities(
+          canonical_id TEXT PRIMARY KEY, current_event_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+          title TEXT NOT NULL DEFAULT '', first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          merged_from_json TEXT NOT NULL DEFAULT '[]', split_from_json TEXT NOT NULL DEFAULT '[]'
+        );
+        CREATE INDEX IF NOT EXISTS radar_event_identities_status ON radar_event_identities(status);
+        CREATE TABLE IF NOT EXISTS radar_event_evolution(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, canonical_id TEXT NOT NULL, event_id TEXT NOT NULL DEFAULT '',
+          action TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS radar_event_evolution_canonical ON radar_event_evolution(canonical_id,id);
+        CREATE TABLE IF NOT EXISTS radar_event_card_versions(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, canonical_id TEXT NOT NULL, revision INTEGER NOT NULL,
+          card_json TEXT NOT NULL, item_ids_json TEXT NOT NULL DEFAULT '[]',
+          change_kind TEXT NOT NULL DEFAULT 'created', added_item_ids_json TEXT NOT NULL DEFAULT '[]',
+          removed_item_ids_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
+          UNIQUE(canonical_id,revision)
+        );
+        CREATE INDEX IF NOT EXISTS radar_event_card_versions_latest ON radar_event_card_versions(canonical_id,revision DESC);
+      `);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(55,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=56').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Radar full-text enrichment cache and configurable daily fetch budget.
+      // Tables were previously created lazily by radar-detail; migration makes
+      // them part of the versioned schema without dropping existing rows.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radar_details(
+          item_id INTEGER PRIMARY KEY REFERENCES radar_items(id) ON DELETE CASCADE,
+          content TEXT NOT NULL, method TEXT NOT NULL, checked INTEGER NOT NULL, error TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS radar_detail_budget(
+          day TEXT PRIMARY KEY, attempts INTEGER NOT NULL
+        );
+      `);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(56,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=57').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS radar_creative_notes(
+        event_id TEXT PRIMARY KEY, item_ids_json TEXT NOT NULL, content TEXT NOT NULL, updated_at INTEGER NOT NULL
+      )`);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(57,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=58').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // 创作记录把用户填写的整体意图与系统生成的导入说明分开保存。
+      const columns = new Set(db.prepare('PRAGMA table_info(batches)').all().map((column) => column.name));
+      if (!columns.has('user_creative_intent')) db.exec("ALTER TABLE batches ADD COLUMN user_creative_intent TEXT NOT NULL DEFAULT ''");
+      if (!columns.has('selection_context')) db.exec("ALTER TABLE batches ADD COLUMN selection_context TEXT NOT NULL DEFAULT ''");
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(58,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=59').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS radar_item_identities(
+        identity TEXT PRIMARY KEY, item_id INTEGER NOT NULL REFERENCES radar_items(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS radar_item_identities_item ON radar_item_identities(item_id);`);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(59,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=60').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`CREATE TABLE candidate_tracks_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, candidate_row_id INTEGER NOT NULL,
+        track TEXT NOT NULL CHECK(track IN ('article','social_cards','micro_post')),
+        status TEXT NOT NULL DEFAULT 'pooled', score REAL, pool_role TEXT NOT NULL DEFAULT '',
+        output_mode TEXT NOT NULL DEFAULT '', selected_at TEXT NOT NULL, locked_at TEXT,
+        updated_at TEXT NOT NULL, UNIQUE(candidate_row_id,track),
+        FOREIGN KEY(candidate_row_id) REFERENCES candidates(id) ON DELETE CASCADE
+      );
+      INSERT INTO candidate_tracks_new SELECT * FROM candidate_tracks;
+      DROP TABLE candidate_tracks;
+      ALTER TABLE candidate_tracks_new RENAME TO candidate_tracks;
+      CREATE INDEX IF NOT EXISTS idx_candidate_tracks_track ON candidate_tracks(track,candidate_row_id);
+      CREATE TABLE IF NOT EXISTS micro_posts (
+        candidate_row_id INTEGER PRIMARY KEY REFERENCES candidates(id) ON DELETE CASCADE,
+        title TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]',
+        sources_json TEXT NOT NULL DEFAULT '[]', review_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL DEFAULT 'draft', updated_at TEXT NOT NULL
+      );`);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(60,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=61').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Canonical event-level evidence shared by radar scoring, event cards,
+      // curated batches and later research stages. event_id is the ephemeral
+      // current grouping id; canonical_id survives regroup/rename.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS radar_evidence_snapshots(
+          canonical_id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL,
+          input_digest TEXT NOT NULL DEFAULT '',
+          fingerprint TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'pending',
+          snapshot_json TEXT NOT NULL DEFAULT '{}',
+          updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS radar_evidence_snapshots_status ON radar_evidence_snapshots(status);
+      `);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(61,?)').run(new Date().toISOString());
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  if (arguments.length < 2 && !db.prepare('SELECT 1 FROM schema_migrations WHERE version=62').get()) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Preserve existing HN schedules and keys so historical origins remain linked.
+      db.exec(`INSERT OR IGNORE INTO collection_sources
+        (plugin_id,plugin_version,source_type,source_key,label,config_json,enabled,managed,origin,created_at,updated_at)
+        SELECT 'hacker-news-collector','1.0.0','hn',source,
+          CASE source WHEN 'radar:hn' THEN 'Hacker News · 最新' ELSE 'Hacker News · 热门讨论' END,
+          json_object('section',CASE source WHEN 'radar:hn' THEN 'latest' ELSE 'front' END,'limit',50),
+          CASE mode WHEN 'off' THEN 0 ELSE 1 END,0,'hn-migration',datetime('now'),datetime('now')
+        FROM radar_schedule WHERE source IN ('radar:hn','radar:hn-front');
+        UPDATE radar_schedule SET mode='manual',minutes=0,adaptive=0
+          WHERE source IN ('radar:hn','radar:hn-front') AND mode='off';`);
+      db.prepare('INSERT INTO schema_migrations(version,applied_at) VALUES(62,?)').run(new Date().toISOString());
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }

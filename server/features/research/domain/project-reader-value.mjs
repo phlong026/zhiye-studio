@@ -54,6 +54,11 @@ export function projectReaderValueInput(event, heat = {}) {
       language: text(repository.language, 40),
       stars: finite(repository.stars, 0),
       topics: list(repository.topics).map((value) => text(value, 40)).slice(0, 12),
+      license: text(repository.license?.type || repository.license, 40),
+      latestRelease: text(repository.latestRelease?.version || repository.latestRelease, 80),
+      supportedPlatforms: list(repository.supportedPlatforms).map((value) => text(value, 40)).slice(0, 8),
+      installation: list(repository.installation).map((value) => text(value, 180)).slice(0, 4),
+      coreCapabilities: list(repository.coreCapabilities).map((value) => text(value, 220)).slice(0, 8),
       discoveryChannels: list(repository.discoveryChannels).slice(0, 6),
       agentDependency: text(repository.agentDependency, 30),
       agentSignals: list(repository.agentSignals).map((value) => text(value, 40)).slice(0, 6),
@@ -74,10 +79,15 @@ export function selectProjectReaderValueCandidates({ clusters = [], eventHeatRan
     : list(eventHeatRanking?.rankings?.repository_projects?.items).length
       ? eventHeatRanking.rankings.repository_projects.items
     : list(eventHeatRanking?.items).filter((item) => item?.repositoryProject || item?.materialType === 'repository');
-  return board.slice(0, resolveProjectReaderValueTopK(topK)).map((heat) => {
+  const candidates = board.map((heat) => {
     const event = events.get(String(heat?.eventId || heat?.event_id || ''));
     return event ? projectReaderValueInput(event, heat) : null;
   }).filter(Boolean);
+  // Preserve the board order within each group. General search must not
+  // displace interest discoveries from the reader-value evaluation window.
+  const isInterest = (candidate) => candidate.repository.discoveryChannels.includes('ai-search');
+  return [...candidates.filter(isInterest), ...candidates.filter((candidate) => !isInterest(candidate))]
+    .slice(0, resolveProjectReaderValueTopK(topK));
 }
 
 export function scoreProjectReaderValue(result = {}) {

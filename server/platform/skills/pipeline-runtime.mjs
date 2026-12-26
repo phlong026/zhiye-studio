@@ -26,11 +26,16 @@ export function bindGenerationSnapshot(gateway, generationSnapshotId) {
  * stage-skill Facade.  The Gateway response is returned unchanged.
  */
 export async function runPipelineStage({ gateway, store, batchId = null, candidateId = null, provider = null,
-  purpose, skillId = purpose, entryPoint = 'pipeline', stageId = purpose, input = null, messages = [],
-  maxOutputTokens, jsonMode = false, thinking = undefined, temperature = undefined, rootRunId = null, workflowRunId = null, parentRunId = null,
+  purpose, skillId = purpose, entryPoint = 'pipeline', stageId = purpose, input = null, messages = [], imageInputs = null,
+  maxOutputTokens, jsonMode = false, thinking = undefined, temperature = undefined, tools = [], toolChoice = null,
+  webSearch = false, rootRunId = null, workflowRunId = null, parentRunId = null,
   generationSnapshotId = null, signal = null, definition = null, onRunCreated = null, resumeFrom = null, resumeLeaseMs = null }) {
   if (!purpose || typeof gateway?.complete !== 'function') throw new Error('Pipeline stage 缺少 purpose 或 LLM Gateway');
   const stageDefinition = definition || { id: String(skillId), kind: 'stage-skill', entryPoints: [entryPoint] };
+  // 只透传供应商原生搜索工具。函数型工具由 Agent 自己的工具循环经 streamComplete
+  // 或直连网关处理，不能在这里改变既有 Agent 的协议路径。
+  const webSearchTools = (Array.isArray(tools) ? tools : [])
+    .filter((tool) => ['web_search', 'web_search_2025_08_26'].includes(String(tool?.type || '')));
   return runSkill({
     skillId: String(skillId), entryPoint, input,
     definition: stageDefinition,
@@ -45,7 +50,9 @@ export async function runPipelineStage({ gateway, store, batchId = null, candida
       gateway,
       toolContext: { batchId, candidateId, provider, generationSnapshotId, rootRunId, workflowRunId, stageId, parentRunId },
       executeStage: async ({ agentRunId, signal: stageSignal, context }) => gateway.complete({
-        provider, purpose, batchId, candidateId, jsonMode, thinking, temperature, maxOutputTokens, messages,
+        provider, purpose, batchId, candidateId, jsonMode, thinking, temperature, maxOutputTokens, messages, ...(imageInputs ? { imageInputs } : {}),
+        ...(webSearchTools.length ? { tools: webSearchTools, ...(toolChoice ? { toolChoice } : {}) } : {}),
+        ...(webSearch ? { webSearch } : {}),
         agentRunId, agentStep: 0, rootRunId: context.toolContext.rootRunId, workflowRunId: context.toolContext.workflowRunId,
         stageId: context.toolContext.stageId, generationSnapshotId: context.toolContext.generationSnapshotId,
         signal: stageSignal || signal,
@@ -131,7 +138,7 @@ export async function resolveSkillToolPolicy({ workspaceRoot, skillId, snapshot 
   };
 }
 
-export async function prepareSkillRun({ gateway, store, batchId, candidateId = null, purpose, bundles, provider, snapshotId = null, selection = null }) {
+export async function prepareSkillRun({ gateway, store, batchId, candidateId = null, purpose, bundles, provider, snapshotId = null, selection = null, stageModelOverrides = null }) {
   const historical=snapshotId?store.getGenerationSnapshot?.(snapshotId):null;
   if(snapshotId&&!historical)throw new Error('指定的 generation snapshot 不存在');
   if(historical&&(historical.batch_id!==batchId||(historical.candidate_row_id??null)!==(candidateId??null)))throw new Error('generation snapshot 不属于当前任务');
@@ -190,7 +197,7 @@ export async function prepareSkillRun({ gateway, store, batchId, candidateId = n
   }
   const stageModels = historical
     ? (historical.snapshot?.stageModels || {})
-    : (gateway.stageModelConfig?.() || {});
+    : { ...(gateway.stageModelConfig?.() || {}), ...(stageModelOverrides || {}) };
   const stageModelsResolved = historical?.snapshot?.stageModelsResolved
     || resolveStageModelsSnapshot({ stageModels, providers: gateway.config?.providers || {} });
   const snapshot=historical?{...historical.snapshot,stageModels:{...stageModels},stageModelsResolved:{...stageModelsResolved},reusedFromSnapshotId:historical.id,createdAt:new Date().toISOString()}:createGenerationSnapshot({

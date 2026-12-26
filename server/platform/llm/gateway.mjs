@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { compactMessages, contextBudget, estimateTokens, SUMMARY_SYSTEM_PROMPT } from './context-manager.mjs';
 import { webSearch as tavilySearch, formatSearchResults } from './web-search.mjs';
 import { outputBudgetFor, TRUNCATION_RETRY_SYSTEM_PROMPT } from './output-budget.mjs';
@@ -37,13 +38,33 @@ function endpoint(baseUrl) {
 
 // 旧的 Prompt JSON 工具协议没有 tool_call_id，继续降级为 user；原生工具协议保留
 // assistant.tool_calls 与 tool.tool_call_id，确保多轮工具结果能被模型正确关联。
-function wireMessages(messages, { nativeTools = false } = {}) {
+const localImageMessage = Symbol('localImageMessage');
+
+// Add local PNGs only at the transport boundary. Text compaction, history and logs stay image-free.
+function attachImages(messages, input, providerName, provider) {
+  if (!input.imageInputs?.length) return messages;
+  if (!input.provider || input.provider !== providerName) throw new Error('图片接收模型与指定模型不一致');
+  const last = messages.at(-1);
+  if (last?.role !== 'user' || typeof last.content !== 'string') throw new Error('图片需要附在用户文字消息后');
+  const responses = provider.protocol === 'responses';
+  const parts = [{type:responses ? 'input_text' : 'text',text:last.content}];
+  for (const url of input.imageInputs) {
+    if (typeof url !== 'string' || !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(url)) throw new Error('只支持本地 PNG 图片输入');
+    parts.push(responses ? {type:'input_image',image_url:url} : {type:'image_url',image_url:{url}});
+  }
+  return [...messages.slice(0,-1),{role:'user',content:parts,[localImageMessage]:true}];
+}
+
+function wireMessages(messages, { nativeTools = false, thinking, model } = {}) {
   return messages.map((message = {}) => {
     const { protected: _protected, ...rest } = message;
+    if (rest[localImageMessage]) return {role:'user',content:rest.content};
     if (!nativeTools) return { role: rest.role === 'tool' ? 'user' : rest.role, content: String(rest.content ?? '') };
     if (rest.role === 'tool' && !rest.tool_call_id) return { role: 'user', content: String(rest.content ?? '') };
     const wired = { ...rest, content: rest.content == null ? null : String(rest.content) };
     if (wired.role !== 'assistant' || !Array.isArray(wired.tool_calls)) delete wired.tool_calls;
+    delete wired.contextCompacted;
+    if (!thinking || !/deepseek/i.test(model) || wired.role !== 'assistant') delete wired.reasoning_content;
     return wired;
   });
 }
@@ -78,7 +99,14 @@ export function thinkingEnabledFor(purpose) {
   return !THINKING_DISABLED_PATTERNS.some((pattern) => pattern.test(key));
 }
 
-function budgetAudit(input,provider,outputBudget,thinking,thinkingReserve){return {...outputBudget,source:Number(input.maxOutputTokens)>0?'caller':(outputBudget.adaptive?'purpose-profile':'default-or-fixed-profile'),thinkingReserve,thinkingEnabled:Boolean(thinking),providerSupportsThinkingToggle:provider.supportsThinkingToggle===true};}
+function inputDigest(input) {
+  if (!input.messages?.length || input.tools?.length || input.webSearch || input.imageInputs?.length || input.images?.length ||
+    input.messages.some(message => typeof message.content !== 'string')) return null;
+  return createHash('sha256').update(JSON.stringify([input.messages, input.temperature,
+    input.jsonMode, input.maxOutputTokens, input.thinking, input.adaptiveOutput])).digest('hex');
+}
+
+function budgetAudit(input,provider,outputBudget,thinking,thinkingReserve){return {...outputBudget,inputDigest:inputDigest(input),source:Number(input.maxOutputTokens)>0?'caller':(outputBudget.adaptive?'purpose-profile':'default-or-fixed-profile'),thinkingReserve,thinkingEnabled:Boolean(thinking),providerSupportsThinkingToggle:provider.supportsThinkingToggle===true};}
 
 // 构造 thinking 相关 payload：开关在 thinking.type，推理强度按 DeepSeek 文档同时发
 // 顶层 reasoning_effort（OpenAI SDK 示例用法）与 thinking 内嵌（接口 schema 用法），
@@ -179,7 +207,12 @@ export class ModelGateway {
     for (const key of ancestorsFor(effectiveStage)) {
       const frozen = historicalResolved[key];
       if (!frozen) continue;
-      if (frozen.disabled) throw Object.assign(new Error(`阶段 ${key} 已配置为不调用模型`), { code: 'STAGE_MODEL_DISABLED', stage: key });
+      if (frozen.disabled) {
+        // deterministic / none 是精确阶段设置，不向未配置的子阶段继承。
+        // 子阶段没有自己的快照条目时继续走下面的任务默认模型回退。
+        if (key !== effectiveStage) continue;
+        throw Object.assign(new Error(`阶段 ${key} 已配置为不调用模型`), { code: 'STAGE_MODEL_DISABLED', stage: key });
+      }
       const resolvedProvider = this.resolve(frozen.provider);
       if (frozen.model && resolvedProvider.provider.model !== frozen.model) {
         throw new Error(`历史阶段模型版本不可用：${frozen.provider}/${frozen.model}`);
@@ -262,7 +295,7 @@ export class ModelGateway {
     try {
       const modes=jsonMode&&provider.supportsJsonMode===true&&!tools.length?[true,false]:[false];
       for(const useJsonMode of modes) {
-        const payload = { model: provider.model, messages: wireMessages(messages, { nativeTools }), temperature };
+        const payload = { model: provider.model, messages: wireMessages(messages, { nativeTools, thinking, model: provider.model }), temperature };
         payload[provider.maxTokensField || 'max_tokens'] = maxTokens;
         Object.assign(payload, thinkingPayload(thinking, provider));
         if (tools.length) payload.tools = tools;
@@ -287,7 +320,7 @@ export class ModelGateway {
         // content 为空串且 finish_reason=length，应当作截断处理，避免空内容传染下游阶段
         if (finishReason === 'length' && !content.trim() && !toolCalls.length) throw new Error(`${provider.label || providerName} 输出达到上限且未返回内容（推理可能占满输出预算）`);
         if (!content.trim() && !toolCalls.length) throw new Error(`${provider.label || providerName} 未返回文本内容（finish=${finishReason || 'unknown'}，输出为空白）`);
-        // thinking 过程（DeepSeek reasoning_content）：只读不回写 prompt，供编辑室/任务日志展示
+        // thinking 过程（DeepSeek reasoning_content）：原生工具续轮需要原值，不能从截断的审计日志恢复
         const reasoning = data.choices?.[0]?.message?.reasoning_content;
         return { content, reasoning: typeof reasoning === 'string' && reasoning ? reasoning : '', usage: data.usage ?? {}, id: data.id ?? null, finishReason, toolCalls };
       }
@@ -316,7 +349,7 @@ export class ModelGateway {
     try {
       const modes = jsonMode && provider.supportsJsonMode === true && !tools.length ? [true, false] : [false];
       for (const useJsonMode of modes) {
-        const payload = { model: provider.model, messages: wireMessages(messages, { nativeTools }), temperature, stream: true };
+        const payload = { model: provider.model, messages: wireMessages(messages, { nativeTools, thinking, model: provider.model }), temperature, stream: true };
         payload[provider.maxTokensField || 'max_tokens'] = maxTokens;
         Object.assign(payload, thinkingPayload(thinking, provider));
         payload.stream_options = { include_usage: true };
@@ -485,29 +518,29 @@ export class ModelGateway {
       let result;
       let fallbackAttemptUsage = null;
       try {
-        result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: context.messages,
+        result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: attachImages(context.messages,input,providerName,provider),
           maxOutputTokens: outputBudget.initial + thinkingReserve, temperature: input.temperature, jsonMode: input.jsonMode, thinking, signal:input.signal,
-          tools: input.tools || [], toolChoice, nativeTools: input.nativeTools === true }, { streamThinking });
+          tools: input.tools || [], toolChoice, nativeTools: input.nativeTools === true, webSearch }, { streamThinking });
       } catch (error) {
         // thinking 开启时推理可能吃光 max_tokens 导致内容为空（finish=length）：回落无思考重试一次
         if (thinking && /未返回流式文本内容/.test(String(error.message || ''))) {
-          result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: context.messages,
+          result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: attachImages(context.messages,input,providerName,provider),
             maxOutputTokens: outputBudget.initial, temperature: input.temperature, jsonMode: input.jsonMode, thinking: false, signal:input.signal,
-            tools: input.tools || [], toolChoice, nativeTools: input.nativeTools === true }, { streamThinking: false });
+            tools: input.tools || [], toolChoice, nativeTools: input.nativeTools === true, webSearch }, { streamThinking: false });
         } else if (!streamThinking && input.tools?.length && error.code === 'INVALID_TOOL_ARGUMENTS') {
           result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey,
             messages: [{ role: 'system', protected: true, content: TOOL_ARGUMENT_RETRY_PROMPT }, ...context.messages],
             maxOutputTokens: outputBudget.initial + thinkingReserve, temperature: input.temperature, jsonMode: input.jsonMode, thinking, signal:input.signal,
-            tools: input.tools, toolChoice, nativeTools: input.nativeTools === true }, { streamThinking: false });
+            tools: input.tools, toolChoice, nativeTools: input.nativeTools === true, webSearch }, { streamThinking: false });
         } else {
           throw error;
         }
       }
       if (thinking && !String(result.content || '').trim() && result.finishReason === 'length') {
         fallbackAttemptUsage = result.usage;
-        result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: context.messages,
+        result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: attachImages(context.messages,input,providerName,provider),
           maxOutputTokens: outputBudget.initial, temperature: input.temperature, jsonMode: input.jsonMode, thinking: false, signal:input.signal,
-          tools: input.tools || [], nativeTools: input.nativeTools === true }, { streamThinking: false });
+          tools: input.tools || [], nativeTools: input.nativeTools === true, webSearch }, { streamThinking: false });
       }
       let attempts = 1;
       let firstAttemptUsage = null;
@@ -533,9 +566,9 @@ export class ModelGateway {
           },
         });
         context = retryContext;
-        result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: retryContext.messages,
+        result = await this.rawCompleteMaybeStream({ providerName, provider, apiKey, messages: attachImages(retryContext.messages,input,providerName,provider),
           maxOutputTokens: outputBudget.retry + thinkingReserve, temperature: input.temperature, jsonMode: input.jsonMode, thinking, signal:input.signal,
-          tools: input.tools || [], toolChoice, nativeTools: input.nativeTools === true }, { streamThinking });
+          tools: input.tools || [], toolChoice, nativeTools: input.nativeTools === true, webSearch }, { streamThinking });
       }
       const promptTokens = Number(result.usage.prompt_tokens || 0) + Number(firstAttemptUsage?.prompt_tokens || 0) + Number(fallbackAttemptUsage?.prompt_tokens || 0);
       const completionTokens = Number(result.usage.completion_tokens || 0) + Number(firstAttemptUsage?.completion_tokens || 0) + Number(fallbackAttemptUsage?.completion_tokens || 0);
@@ -559,7 +592,7 @@ export class ModelGateway {
       this.store.recordModelCall({ provider: providerName, model: provider.model, purpose: input.purpose,
         batchId: input.batchId, candidateId: input.candidateId,
         estimatedInputTokens: context?.afterTokens ?? estimateTokens(input.messages), compressed: context?.compressed,
-        latencyMs: Date.now() - started, status: error.code === 'INVALID_TOOL_ARGUMENTS' ? 'invalid_output' : 'failed', error: error.message,
+        latencyMs: Date.now() - started, status: error.code === 'INVALID_TOOL_ARGUMENTS' ? 'invalid_output' : 'failed', error: input.imageInputs?.length ? '图片审稿请求失败' : error.message,
         outputBudget:budgetAudit(input,provider,outputBudget,thinking,thinkingReserve),generationSnapshotId:input.generationSnapshotId,...traceFields(input) });
       throw error;
     }

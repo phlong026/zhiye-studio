@@ -5,11 +5,11 @@ import { ModelGateway } from '../server/platform/llm/gateway.mjs';
 import { wireResponsesInput, responsesPayload, responsesToolDefinitions } from '../server/platform/llm/responses-api.mjs';
 import { testConfigurationResolver } from './helpers/gateway-configuration.mjs';
 
-function gateway(port) {
+function gateway(port, model = 'mock') {
   process.env.TEST_RESPONSES_KEY = 'secret';
   return new ModelGateway({ llm: {
     defaultProvider: 'test', requestTimeoutMs: 2000, safetyReserveTokens: 32, recentMessageCount: 8,
-    providers: { test: { label: 'Test', protocol: 'responses', baseUrl: `http://127.0.0.1:${port}`, model: 'mock', apiKeyEnv: 'TEST_RESPONSES_KEY', contextWindow: 32000, maxOutputTokens: 1200, supportsJsonMode: true, reasoningEffort: 'low' } },
+    providers: { test: { label: 'Test', protocol: 'responses', baseUrl: `http://127.0.0.1:${port}`, model, apiKeyEnv: 'TEST_RESPONSES_KEY', contextWindow: 32000, maxOutputTokens: 1200, supportsJsonMode: true, reasoningEffort: 'low' } },
   } }, { recordModelCall() { return 1; } }, testConfigurationResolver);
 }
 
@@ -89,6 +89,36 @@ test('Responses 流式事件转换为统一 LLMEvent，工具参数可增量拼�
   }
 });
 
+test('Responses 流式事件保留服务端执行的 web_search_call', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end([
+        'event: response.created\ndata: {"type":"response.created","response":{"id":"resp-search"}}\n\n',
+        'event: response.output_item.added\ndata: {"type":"response.output_item.added","item":{"id":"ws_1","type":"web_search_call","status":"in_progress","action":{"type":"search","query":"测试查询"}}}\n\n',
+        'event: response.web_search_call.completed\ndata: {"type":"response.web_search_call.completed","item_id":"ws_1","query":"测试查询"}\n\n',
+        'event: response.output_item.done\ndata: {"type":"response.output_item.done","item":{"id":"ws_1","type":"web_search_call","status":"completed","action":{"type":"search","query":"测试查询"}}}\n\n',
+        'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"{\\"results\\":[{\\"url\\":\\"https://example.com/a\\"}]}"}\n\n',
+        'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp-search","status":"completed","usage":{"input_tokens":3,"output_tokens":4}}}\n\n',
+      ].join(''));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const model = gateway(server.address().port);
+    const result = await model.streamComplete({ purpose: 'topic-evidence-search', thinking: false, webSearch: true,
+      tools: [{ type: 'web_search' }], toolChoice: 'auto', messages: [{ role: 'user', content: 'hi' }] });
+    assert.deepEqual(result.toolCalls, [{
+      id: 'ws_1', name: 'web_search', input: { type: 'search', query: '测试查询' }, providerExecuted: true,
+    }]);
+    assert.equal(result.content, '{"results":[{"url":"https://example.com/a"}]}');
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('Responses 工具定义与 Chat Completions 工具定义保持协议隔离', () => {
   assert.deepEqual(responsesToolDefinitions([{ type: 'function', function: { name: 'x', parameters: { type: 'object' } } }]), [
     { type: 'function', name: 'x', description: '', parameters: { type: 'object' } },
@@ -138,4 +168,56 @@ test('Responses 响应保留服务端执行的 web_search_call', async () => {
   assert.deepEqual(result.toolCalls, [{
     id: 'ws_1', name: 'web_search', input: { type: 'search', query: '测试查询' }, providerExecuted: true, status: 'completed',
   }]);
+});
+
+test('DeepSeek Responses 编辑室双工具续轮把并行调用归为同一步，只回传一次 reasoning_text', async t => {
+  const seen = [];
+  const server = http.createServer(async (req,res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw);
+    seen.push(body);
+    if (body.stream) {
+      res.writeHead(200, {'content-type':'text/event-stream'});
+      res.end('data: {"type":"response.output_text.delta","delta":"ok"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n');
+    } else res.end(JSON.stringify({ status:'completed', output_text:'ok' }));
+  });
+  await new Promise(resolve => server.listen(0,'127.0.0.1',resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const port = server.address().port;
+  const model = gateway(port,'deepseek-v4-flash');
+  const text = ' fixture '.repeat(2500);
+  const calls = ['a','b'].map(id => ({id,type:'function',function:{name:id,arguments:'{}'}}));
+  const input = { purpose:'editorial-room', nativeTools:true, thinking:true,
+    tools:calls.map(c=>({ type:'function', function:{name:c.id,parameters:{type:'object'}} })),
+    messages:[{role:'user',content:'test'}, {role:'assistant',content:null,reasoning_content:text,tool_calls:calls},
+      ...calls.map(c=>({role:'tool',tool_call_id:c.id,content:'{}'}))] };
+  await model.complete(input);
+  await model.streamComplete(input);
+  await model.complete({...input,thinking:false});
+  await gateway(port).complete(input);
+  assert.equal(seen.length,4);
+  for (const [index,body] of seen.entries()) {
+    const items = body.input.slice(1);
+    if (index < 2) assert.deepEqual(items.shift(),{type:'reasoning',content:[{type:'reasoning_text',text}]});
+    // 并行调用必须所有 function_call 在前、function_call_output 在后。若交错为
+    // call/output/call/output，DeepSeek 会把第二个调用视为新的一步并报 400。
+    assert.deepEqual(items.map(x=>x.type),['function_call','function_call','function_call_output','function_call_output']);
+    assert.deepEqual(items.map(x=>x.call_id),['a','b','a','b']);
+  }
+});
+
+test('Responses 并行调用保留 reasoning → assistant 文本 → 全部 call → 全部 output 的顺序', () => {
+  const items = wireResponsesInput([
+    { role: 'user', content: '测试' },
+    { role: 'assistant', content: '先查两件事。', reasoning_content: '先调用两个工具。', tool_calls: [
+      { id: 'call_a', type: 'function', function: { name: 'a', arguments: '{"x":1}' } },
+      { id: 'call_b', type: 'function', function: { name: 'b', arguments: '{"x":2}' } },
+    ] },
+    { role: 'tool', tool_call_id: 'call_a', content: '{"ok":1}' },
+    { role: 'tool', tool_call_id: 'call_b', content: '{"ok":2}' },
+  ], { nativeTools: true, replayReasoning: true });
+  assert.deepEqual(items.map(x => x.type || x.role), ['user', 'reasoning', 'message', 'function_call', 'function_call', 'function_call_output', 'function_call_output']);
+  assert.equal(items[2].role, 'assistant');
+  assert.deepEqual(items.filter(x => x.call_id).map(x => x.call_id), ['call_a', 'call_b', 'call_a', 'call_b']);
 });

@@ -1,14 +1,23 @@
 import { validateSourceConfiguration } from '../../../platform/collectors/contracts.mjs';
+import { normalizeWeiboHotConfig } from '../../../../plugins/weibo-hot/collector.mjs';
 import crypto from 'node:crypto';
 
 function reddit(value){const text=String(value||'').trim();const match=text.match(/^(?:https?:\/\/(?:www\.)?reddit\.com\/)?(?:r\/)?([A-Za-z0-9_]{2,21})(?:[/?#].*)?$/i);if(!match)throw new Error('请输入有效的 Reddit 分区，例如 programming、r/programming 或完整 URL');return match[1];}
 function route(value){const text=String(value||'').trim();if(!text.startsWith('/')||text.startsWith('//'))throw new Error('RSSHub 路由必须以单个 / 开头');return text.includes('limit=')?text:`${text}${text.includes('?')?'&':'?'}limit=30`;}
 function url(value){const parsed=new URL(String(value||'').trim());if(!['http:','https:'].includes(parsed.protocol))throw new Error('只支持 HTTP/HTTPS URL');return parsed.href;}
 export function sourceInputForPlugin(pluginId,input={}){
+  if(pluginId==='hacker-news-collector'){
+    const section=input.section||'latest';
+    if(!['latest','front'].includes(section))throw new Error('HN 榜单类型无效');
+    return {sourceType:'hn',sourceKey:section==='front'?'radar:hn-front':'radar:hn',
+      label:String(input.label||(section==='front'?'Hacker News · 热门讨论':'Hacker News · 最新')).trim(),
+      config:{section,limit:Number(input.limit)||50}};
+  }
   if(pluginId==='reddit-collector'){const subreddit=reddit(input.subreddit||input.value);return {sourceType:'reddit',sourceKey:`reddit:r/${subreddit}`,label:String(input.label||`r/${subreddit}`).trim(),config:{subreddit,sort:input.sort||'hot',limit:Number(input.limit)||15}};}
   if(pluginId==='feed-collector'){const feedUrl=url(input.url||input.value);return {sourceType:'direct',sourceKey:`direct:${feedUrl}`,label:String(input.label||new URL(feedUrl).hostname).trim(),config:{url:feedUrl}};}
   if(pluginId==='rsshub-collector'){const normalized=route(input.route||input.value);const identity=normalized.replace(/([?&])limit=\d+(?:&|$)/i,'$1').replace(/[?&]$/,'');const twitter=/^\/twitter\/user\//i.test(identity);return {sourceType:twitter?'twitter':'rsshub',sourceKey:`${twitter?'twitter':'rsshub'}:${identity}`,label:String(input.label||identity).trim(),config:{route:normalized}};}
   if(pluginId==='x-search-collector'){const mode=input.mode||'fixed';const query=String(input.query||'').trim();if(mode!=='trending'&&!query)throw new Error('X 搜索条件不能为空');const searchType=input.searchType||'Latest';const limit=Number(input.limit)||20;const maxAgeHours=Number(input.maxAgeHours)||168;const legacyCountry=String(input.country||'').trim().toLowerCase();const legacyWoeid={worldwide:'1','united-states':'23424977',japan:'23424856',china:'23424781'}[legacyCountry]||'';const woeid=String(input.woeid||legacyWoeid||'1').trim();if(mode==='trending'&&!/^\d{1,12}$/.test(woeid))throw new Error('趋势地区请填写 WOEID 数字（全球为 1）');const identity=mode==='trending'?`${woeid}:${limit}`:`${query}:${searchType}`;return {sourceType:'x',sourceKey:`x:${mode}:${identity}`,label:String(input.label||`X · ${mode==='query-pool'?'查询词池':mode==='trending'?`趋势 ${woeid}`:query.split(/\r?\n/)[0]}`).trim(),config:{mode,query,searchType,limit,maxAgeHours,woeid}};}
+  if(pluginId==='weibo-hot-collector'){return {sourceType:'weibo-hot',sourceKey:'weibo-hot:trending',label:String(input.label||'微博热搜博文').trim(),config:normalizeWeiboHotConfig(input)};}
   if(pluginId==='tech-twitter-collector'){const limit=Math.min(20,Math.max(1,Number(input.limit)||20));const timeoutMs=Math.min(120000,Math.max(5000,Number(input.timeoutMs)||30000));return {sourceType:'x',sourceKey:`x:techtwitter:all:${limit}`,label:String(input.label||'TechTwitter 全面精选').trim(),config:{limit,timeoutMs}};}
   if(pluginId==='paper-radar-collector'){const windowDays=Math.min(30,Math.max(1,Number(input.windowDays)||7));const limit=Math.min(100,Math.max(1,Number(input.limit)||10));return {sourceType:'paper',sourceKey:'paper:radar',label:String(input.label||'学术论文雷达').trim(),config:{windowDays,limit}};}
   if(pluginId==='wechat-account-collector'){const identifier=String(input.identifier||'').trim();if(!identifier)throw new Error('公众号标识不能为空');const identifierType=input.identifierType||'ghid';const limit=Number(input.limit)||30;const maxAgeHours=Number(input.maxAgeHours)||168;return {sourceType:'wechat',sourceKey:`wechat:${identifierType}:${identifier}`,label:String(input.label||`微信公众号 · ${identifier}`).trim(),config:{identifier,identifierType,limit,maxAgeHours}};}

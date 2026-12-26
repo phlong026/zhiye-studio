@@ -1,8 +1,9 @@
+import { getMicroPost, saveMicroPost, runMicroPost } from '../../../features/micro-post/application/micro-post-service.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isPureProjectEvent, readDiscussionResearchContext, scoreCards } from '../../../features/research/index.mjs';
 import { normalizeEditorialCategory } from '../../../features/research/domain/editorial-categories.mjs';
-import { resolveEditorialMode, routeBreakingAnalysis } from '../../../features/articles/index.mjs';
+import { buildBreakingEditorialContext, ensureBreakingEditorialFacts, resolveEditorialMode, routeBreakingAnalysis } from '../../../features/articles/index.mjs';
 import { buildMaterialBrief } from '../../../shared/domain/material-brief.mjs';
 import { buildCustomFactSheet, customFactMarkdown, customSourceUrl, socialRouteForContentType } from '../../../features/social-cards/index.mjs';
 import { socialRouteForContentClass } from '../../../features/social-cards/domain/social-routing.mjs';
@@ -19,6 +20,7 @@ import { getFactAttachment, selectConversationSearchAttachments } from '../../ag
 import { runCustomSocialAgentTurn } from '../../../features/social-cards/application/agent/custom-social-adapter.mjs';
 import { runWithThinkingSink } from '../../llm/gateway.mjs';
 import { parseModelJson } from '../../llm/model-json.mjs';
+import { ensureEditorialGateCorrection } from '../../../features/articles/application/editorial-gate-correction.mjs';
 
 function readJsonFile(filePath) {
   try { return JSON.parse(fs.readFileSync(filePath, 'utf8')); } catch { return null; }
@@ -155,6 +157,28 @@ function compositeScoreContext({ root, batchId, hotspots, store }) {
 export async function handleCandidateRoutes({ request, response, pathname, searchParams, root, config, store, body, json, models, aiJobs, localSecurity,
   batchWorkdir, articleWorkdir, socialCardWorkdir, writeUtf8, candidateRepositoryUrl, candidateEventGroups, attachEventConclusions,
   evaluateCustomCardGate }) {
+  const microMatch = pathname.match(/^\/api\/candidates\/(\d+)\/micro-post$/);
+  const microActionMatch = pathname.match(/^\/api\/candidates\/(\d+)\/micro-post\/(generate|review|revise)$/);
+  if (microMatch || microActionMatch) {
+    const id = Number((microMatch || microActionMatch)[1]), action = microActionMatch?.[2];
+    const candidate = store.getCandidate(id);
+    if (!candidate?.tracks.some(track => track.track === 'micro_post')) return respond(json, response, 404, { error: '贴文候选不存在' });
+    try {
+      if (request.method === 'GET' && microMatch) return respond(json, response, 200, getMicroPost(store, id));
+      if (request.method === 'PUT' && microMatch) {
+        const input = await body(request);
+        return respond(json, response, 200, saveMicroPost(store, id, { title: input.title, body: input.body, tags: input.tags }));
+      }
+      if (request.method === 'POST' && microActionMatch) {
+        const input = await body(request);
+        const result = await runMicroPost({ store, gateway: models, id, action, provider: input.provider, workspaceRoot: root,
+          ...(action === 'revise' ? { reviseDraft: input } : {}) });
+        return respond(json, response, 200, result);
+      }
+      return respond(json, response, 405, { error: '不支持的请求方法' });
+    } catch (error) { return respond(json, response, 400, { error: error.message }); }
+  }
+
   const similarMatch = pathname.match(/^\/api\/candidates\/(\d+)\/similar$/);
   if (similarMatch && request.method === 'GET') return respond(json, response, 200, store.findSimilarArticles(Number(similarMatch[1])));
   const similarSocialMatch = pathname.match(/^\/api\/candidates\/(\d+)\/similar-social$/);
@@ -206,7 +230,7 @@ export async function handleCandidateRoutes({ request, response, pathname, searc
   }
   const breakingRouteMatch = pathname.match(/^\/api\/batches\/([^/]+)\/breaking-analysis\/route$/);
   if (breakingRouteMatch && request.method === 'POST') {
-    try { const input = await body(request); return respond(json, response, 200, routeBreakingAnalysis({ store, batchId: decodeURIComponent(breakingRouteMatch[1]), tracks: input.tracks })); }
+    try { const input = await body(request); return respond(json, response, 200, routeBreakingAnalysis({ store, batchId: decodeURIComponent(breakingRouteMatch[1]), tracks: input.tracks, confirmMicroReview: input.confirmMicroReview })); }
     catch (error) { return respond(json, response, 400, { error: error.message }); }
   }
   if (candidatesMatch && request.method === 'POST') {
@@ -219,12 +243,24 @@ export async function handleCandidateRoutes({ request, response, pathname, searc
         (batch?.hotspots || []).filter((hotspot) => input.hotspotIds.some((id) => Number(id) === Number(hotspot.id))));
       if (projects.length) return respond(json, response, 409, { error: 'GitHub 项目默认只能进入项目图文池；文章路线需要人工选题放行并通过事实门禁', code: 'ARTICLE_ROUTE_REQUIRES_PROMOTION', hotspotIds: projects.map((item) => item.id) });
     }
-    const added = store.addCandidates(batchId, input.hotspotIds, { tracks });
-    if (tracks.includes('social_cards') && (input.socialContentClass || input.socialMaterialType || input.socialOutputMode)) {
-      const outputMode = String(input.socialOutputMode || '');
-      const materialType = String(input.socialMaterialType || (outputMode.includes('tool-cards') ? 'repository' : outputMode.includes('custom-cards') ? 'custom' : 'event'));
-      const route = input.socialContentClass ? socialRouteForContentClass(String(input.socialContentClass)) : socialRouteForContentType(materialType);
-      const resolvedMaterialType = input.socialContentClass === 'github_project' ? 'repository' : input.socialContentClass ? 'event' : route.materialType;
+    store.addCandidates(batchId, input.hotspotIds, { tracks });
+    if (tracks.includes('social_cards')) {
+      const explicitRoute = Boolean(input.socialContentClass || input.socialMaterialType || input.socialOutputMode);
+      let route;
+      let resolvedMaterialType;
+      if (explicitRoute) {
+        const outputMode = String(input.socialOutputMode || '');
+        const materialType = String(input.socialMaterialType || (outputMode.includes('tool-cards') ? 'repository' : outputMode.includes('custom-cards') ? 'custom' : 'event'));
+        route = input.socialContentClass ? socialRouteForContentClass(String(input.socialContentClass)) : socialRouteForContentType(materialType);
+        resolvedMaterialType = input.socialContentClass === 'github_project' ? 'repository' : input.socialContentClass ? 'event' : route.materialType;
+      } else {
+        // 没有显式路线时按被加入的热点推断：只有项目热点才走工具图文，其余默认事件图文。
+        // 不能依赖候选表默认值，否则从图文预选“加入图文池”的事件会被误分到工具图文编辑室。
+        const batch = store.getBatch(batchId);
+        const selectedHotspots = (batch?.hotspots || []).filter((hotspot) => input.hotspotIds.some((id) => Number(id) === Number(hotspot.id)));
+        resolvedMaterialType = selectedHotspots.length && selectedHotspots.every((hotspot) => isPureProjectEvent(hotspot)) ? 'repository' : 'event';
+        route = socialRouteForContentType(resolvedMaterialType);
+      }
       const socialCandidates = store.listCandidates(batchId, 'social_cards').filter((candidate) => input.hotspotIds.some((hotspotId) => Number(hotspotId) === Number(candidate.hotspot_id)));
       for (const candidate of socialCandidates) {
         saveSocialMaterialType(store, candidate.id, resolvedMaterialType);
@@ -232,8 +268,13 @@ export async function handleCandidateRoutes({ request, response, pathname, searc
         store.updateCandidateTrack(candidate.id, 'social_cards', { output_mode: route.outputMode, pool_role: input.poolRole || route.poolRole });
         store.saveCardEditorial(candidate.id, { ...store.getCardEditorial(candidate.id), output_mode: route.outputMode });
       }
+      // 评分详情必须按 social_cards 候选定位：addCandidates 的返回值默认只列 article 轨，
+      // 新手动补选的纯图文候选不在其中，之前会因此漏存榜单带来的 G_social 评分与维度。
+      if (input.socialScoreDetails && input.hotspotIds.length === 1) {
+        const scored = socialCandidates.find((candidate) => Number(candidate.hotspot_id) === Number(input.hotspotIds[0]));
+        if (scored) store.saveSocialScore(scored.id, input.socialScoreDetails);
+      }
     }
-    if (tracks.includes('social_cards') && input.socialScoreDetails && input.hotspotIds.length === 1) { const candidate = added.find((item) => Number(item.hotspot_id) === Number(input.hotspotIds[0])); if (candidate) store.saveSocialScore(candidate.id, input.socialScoreDetails); }
     return respond(json, response, 201, store.listCandidates(batchId, input.track || tracks[0]));
   }
   const compositeMatch = pathname.match(/^\/api\/batches\/([^/]+)\/candidates\/composite$/);
@@ -418,7 +459,34 @@ async function handleIndependentCreation({ request, response, pathname, root, co
     const candidate = store.getCandidate(Number(retryMatch[1])); if (!candidate) return respond(json, response, 404, { error: '自主写作项目不存在' }); const creation = store.getCustomArticleRequestByCandidate(candidate.id); const outputMode = candidate.tracks?.find((item) => item.track === 'article')?.output_mode || candidate.output_mode || ''; if (!creation && !['wechat-experience', 'wechat-tutorial'].includes(outputMode)) return respond(json, response, 409, { error: '该候选不是自主写作项目' }); const input = await body(request); const explicitSkillId = String(input.skillId || '').trim(); const requestedStages = input.stageSkills && typeof input.stageSkills === 'object' ? input.stageSkills : {}; const hasExplicitStages = Object.values(requestedStages).some((value) => String(value || '').trim()); const previousSnapshot = (input.useLatestSkill === true || explicitSkillId || hasExplicitStages) ? null : store.findLatestGenerationSnapshot({ batchId: candidate.batch_id, candidateId: candidate.id, purposes: ['tutorial', 'personal-writing'] }); const articleMode = outputMode === 'wechat-experience' ? 'experience' : 'tutorial'; const skillSelection = previousSnapshot ? null : await resolveEntryWriterSkill({ workspaceRoot: root, entryPoint: 'independent-writing', contentType: articleMode, requestedSkillId: explicitSkillId, recommendedSkillId: articleMode === 'experience' ? 'wechat-mp-personal-writing' : 'wechat-mp-tutorial' }); const stageSelections = previousSnapshot ? null : await resolveArticleStageSkills({ workspaceRoot: root, entryPoint: 'independent-writing', requested: requestedStages }); const job = aiJobs.start({ batchId: candidate.batch_id, candidateId: candidate.id, provider: previousSnapshot ? null : input.provider, type: 'tutorial', snapshotId: previousSnapshot?.id || null, skillSelection, stageSelections }); if (creation) store.updateCustomArticleRequest(creation.id, { latestJobId: job.id }); return respond(json, response, 202, { ...job, candidate });
   }
   const candidateMatch = pathname.match(/^\/api\/candidates\/(\d+)$/);
-  if (candidateMatch && request.method === 'GET') { const candidate = store.getCandidate(Number(candidateMatch[1])); if (candidate) { candidate.events = candidateEventGroups(candidate); const card = candidate.events.map((group) => group.card).find(Boolean); if (card) candidate.event_card = card; candidate.research_context = readDiscussionResearchContext({ workspaceRoot: root, batchId: candidate.batch_id, candidate, events: candidate.events }); candidate.editorial_mode = resolveEditorialMode(candidate); candidate.editorial = candidate.editorial || {}; const materialBrief = buildMaterialBrief({ candidate, editorial: candidate.editorial, researchContext: candidate.research_context, events: candidate.events }); candidate.editorial.material_brief = materialBrief; if (candidate.research_context) candidate.research_context.material_readiness = materialBrief.material_readiness; } return respond(json, response, candidate ? 200 : 404, candidate ?? { error: '候选不存在' }); }
+  if (candidateMatch && request.method === 'GET') {
+    const candidateId = Number(candidateMatch[1]);
+    const candidate = ensureBreakingEditorialFacts({ store, candidateId }) || store.getCandidate(candidateId);
+    if (candidate) {
+      const breakingContext = buildBreakingEditorialContext({ store, candidate });
+      if (breakingContext) {
+        candidate.breaking_analysis = breakingContext.analysis;
+        candidate.events = breakingContext.events;
+        candidate.event_card = breakingContext.events[0]?.card || null;
+        candidate.research_context = breakingContext.researchContext;
+      } else {
+        candidate.events = candidateEventGroups(candidate);
+        const card = candidate.events.map((group) => group.card).find(Boolean);
+        if (card) candidate.event_card = card;
+        candidate.research_context = readDiscussionResearchContext({ workspaceRoot: root, batchId: candidate.batch_id, candidate, events: candidate.events });
+      }
+      candidate.editorial_mode = resolveEditorialMode(candidate);
+      candidate.editorial = candidate.editorial || {};
+      const materialBrief = buildMaterialBrief({ candidate, editorial: candidate.editorial, researchContext: candidate.research_context, events: candidate.events });
+      candidate.editorial.material_brief = materialBrief;
+      if (!String(candidate.editorial.writing_stance || '').trim() && materialBrief.writing_stance) candidate.editorial.writing_stance = materialBrief.writing_stance;
+      candidate.editorial.material_readiness = materialBrief.material_readiness;
+      if (candidate.research_context) candidate.research_context.material_readiness = materialBrief.material_readiness;
+      const gateCorrected = ensureEditorialGateCorrection({ store, candidateId, suppliedCandidate: candidate });
+      if (gateCorrected?.messages && gateCorrected.messages.length !== candidate.messages?.length) candidate.messages = gateCorrected.messages;
+    }
+    return respond(json, response, candidate ? 200 : 404, candidate ?? { error: '候选不存在' });
+  }
   if (candidateMatch && request.method === 'PATCH') { const candidate = store.updateCandidate(Number(candidateMatch[1]), await body(request)); return respond(json, response, candidate ? 200 : 404, candidate ?? { error: '候选不存在' }); }
   if (candidateMatch && request.method === 'DELETE') { store.deleteCandidate(Number(candidateMatch[1])); return respond(json, response, 200, { ok: true }); }
   const candidateTracksMatch = pathname.match(/^\/api\/candidates\/(\d+)\/tracks$/);

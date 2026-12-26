@@ -1,3 +1,4 @@
+import { nativeModelTurn } from '../../../../platform/agent/model-events.mjs';
 import { runSkill } from '../../../../platform/agent/harness.mjs';
 import { buildConversationToolCatalog, buildNativeToolDefinitions, providerSupportsNativeTools, providerSupportsToolCallStreaming } from '../../../../platform/agent/tool-catalog.mjs';
 import { deriveAgentEntryCapabilities } from '../../../../platform/agent/entry-capabilities.mjs';
@@ -10,6 +11,8 @@ import { mergeResearchPoints } from '../../domain/research-selection.mjs';
 import { buildFormUpdateTool, createFormUpdateHandler, normalizeFormState } from '../../../../platform/agent/form-update-tool.mjs';
 import { runEditorialPreflight } from '../editorial-preflight.mjs';
 import { WRITING_STANCES } from '../../../../shared/domain/writing-stance.mjs';
+import { buildBreakingEditorialContext, ensureBreakingEditorialFacts } from '../../domain/breaking-editorial-context.mjs';
+import { ensureEditorialGateCorrection } from '../editorial-gate-correction.mjs';
 
 export const EDITORIAL_AGENT_CAPABILITIES = Object.freeze(['cap_filesystem_project_read', 'cap_content_url_fetch', 'cap_content_passage_retrieve', 'cap_content_web_search', 'cap_content_news_search']);
 const FORM_UPDATE_CAPABILITY = 'cap_agent_form_update';
@@ -23,8 +26,8 @@ const EDITORIAL_FORM_FIELDS = Object.freeze({
     description: '必须同时写明研判关系（如反常、利益冲突、前后变化、对比、趋势）和具体依据锚点（如事件、来源、报道或日期）。',
   },
 });
-export const EDITORIAL_FORM_UPDATE_TOOL = buildFormUpdateTool({ capability: FORM_UPDATE_CAPABILITY, name: '更新编辑底稿', description: '以增量方式更新编辑底稿和选题决策。多值字段追加/删除/清空，角度、命题和研判主线明确替换；不会因补一条内容覆盖已有内容。', fields: EDITORIAL_FORM_FIELDS });
-export const EDITORIAL_APPLICATION_TOOLS = Object.freeze([Object.freeze({
+const EDITORIAL_FORM_UPDATE_TOOL = buildFormUpdateTool({ capability: FORM_UPDATE_CAPABILITY, name: '更新编辑底稿', description: '以增量方式更新编辑底稿和选题决策。多值字段追加/删除/清空，角度、命题和研判主线明确替换；不会因补一条内容覆盖已有内容。', fields: EDITORIAL_FORM_FIELDS });
+const EDITORIAL_APPLICATION_TOOLS = Object.freeze([Object.freeze({
   capability: 'cap_editorial_research_select',
   name: '选择研判拓展点',
   description: '根据当前文章角度和命题，选择本选题研判报告中的具体拓展点并写入编辑底稿。',
@@ -117,9 +120,13 @@ function persistEditorialFormState(store, candidateId, state) {
 
 export async function runEditorialAgentTurn({ gateway, store, registry, candidateId, provider, answer = '', events = [], retrieve = null, workspaceRoot, projectPath = '', onEvent = () => {}, budget = {}, suppliedUrls = [], allowedCapabilities = null, signal = null, resumeFrom = '', onRunCreated = null }) {
   const candidate = store.getCandidate(candidateId); if (!candidate) throw new Error('候选不存在'); if (candidate.editorial.brief_status === 'LOCKED') throw new Error('简报已经锁定；如需改方向，请先建立新候选'); if (answer.trim()) store.addEditorialMessage(candidateId, 'user', answer.trim());
-  const current = store.getCandidate(candidateId), providerConfig = gateway.config.providers[provider || gateway.config.defaultProvider], researchContext = readDiscussionResearchContext({ workspaceRoot, batchId: current.batch_id, candidate: current, events });
-  const baseMessages = await buildEditorialMessages({ ...current, research_context: researchContext }, answer, events, retrieve, workspaceRoot, researchContext);
-  const adaptation = buildAdaptation({ adaptation: requireAgentAdaptation(workspaceRoot, 'agent.editorial'), inputs: { events, suppliedUrls, projectPath }, workspaceRoot, store, batchId: candidate.batch_id, candidateId, consumerId: 'agent.editorial', searchMaxResults: false });
+  ensureBreakingEditorialFacts({ store, candidateId });
+  const current = ensureEditorialGateCorrection({ store, candidateId }) || store.getCandidate(candidateId), providerConfig = gateway.config.providers[provider || gateway.config.defaultProvider];
+  const breakingContext = buildBreakingEditorialContext({ store, candidate: current });
+  const effectiveEvents = breakingContext?.events || events;
+  const researchContext = breakingContext?.researchContext || readDiscussionResearchContext({ workspaceRoot, batchId: current.batch_id, candidate: current, events: effectiveEvents });
+  const baseMessages = await buildEditorialMessages({ ...current, research_context: researchContext }, answer, effectiveEvents, retrieve, workspaceRoot, researchContext);
+  const adaptation = buildAdaptation({ adaptation: requireAgentAdaptation(workspaceRoot, 'agent.editorial'), inputs: { events: effectiveEvents, suppliedUrls, projectPath }, workspaceRoot, store, batchId: candidate.batch_id, candidateId, consumerId: 'agent.editorial', searchMaxResults: false });
   // 研判选择是编辑室自身的本地业务动作，不依赖技能配置中的插件白名单；
   // 外部资料工具仍严格遵循 allowedCapabilities。
   const effectiveAllowedCapabilities = Array.isArray(allowedCapabilities)
@@ -132,7 +139,7 @@ export async function runEditorialAgentTurn({ gateway, store, registry, candidat
   if (!nativeTools) throw new Error('当前模型未启用原生工具调用，编辑室需要支持 function tools 的模型才能运行');
   if (projectPath && !catalog.some((item) => item.capability === 'cap_filesystem_project_read')) throw new Error('编辑室当前未启用本地项目读取能力，请在技能工具配置中启用 cap_filesystem_project_read');
   const toolInstruction = `${ENVELOPE_INSTRUCTION}\n所有工具调用必须通过 API 原生 function tool 完成；不要在文本中伪造 tool_requests JSON。`;
-  const messages = [...baseMessages, { role: 'system', protected: true, content: `${toolInstruction}\n本地项目读取结果属于【素材】，只有用户明确说明本人实际安装、运行或使用后，相关陈述才能记入【体验】。\n当前业务资源：${JSON.stringify({ ...resourceSummary(events, resources), project: projectPath ? 'project:current' : null })}` }];
+  const messages = [...baseMessages, { role: 'system', protected: true, content: `${toolInstruction}\n本地项目读取结果属于【素材】，只有用户明确说明本人实际安装、运行或使用后，相关陈述才能记入【体验】。\n当前业务资源：${JSON.stringify({ ...resourceSummary(effectiveEvents, resources), project: projectPath ? 'project:current' : null })}` }];
   const resumeMessages = resumeFrom
     ? [{ role: 'user', content: answer.trim() || '请从上一次 Agent checkpoint 继续执行。' }]
     : messages;
@@ -140,7 +147,7 @@ export async function runEditorialAgentTurn({ gateway, store, registry, candidat
   const agent = await runSkill({ gateway, entryPoint: 'editorial', registry, catalog, messages: resumeMessages, store, budget, signal, onRunCreated,
     ...(resumeFrom ? { resumeFrom } : {}), toolContext: { batchId: candidate.batch_id, candidateId, skillId: 'editorial-room-chat', provider: provider || gateway.config.defaultProvider, workspaceRoot, allowedRoots: buildAllowedRoots(workspaceRoot, projectPath), allowedCapabilities: catalog.map((item) => item.capability), toolHandlers: {
     'cap_editorial_research_select': (input) => selectEditorialResearchPoints({ store, candidateId, researchContext, input }),
-    cap_editorial_preflight: async (input) => editorialPreflightToolResult(await runEditorialPreflight({ store, candidateId, batchId: candidate.batch_id, workspaceRoot, events, researchContext, force: Boolean(input?.force) })),
+    cap_editorial_preflight: async (input) => editorialPreflightToolResult(await runEditorialPreflight({ store, candidateId, batchId: candidate.batch_id, workspaceRoot, events: effectiveEvents, researchContext, force: Boolean(input?.force) })),
     [FORM_UPDATE_CAPABILITY]: formUpdateHandler,
     [CONVERSATION_FINISH_CAPABILITY]: finishHandler,
   } }, onEvent, resolveArguments: adaptation.resolveArguments,
@@ -150,7 +157,7 @@ export async function runEditorialAgentTurn({ gateway, store, registry, candidat
       if (step === 0) { const first = deterministicProjectReadRequest({ resources, note: '正在读取用户明确指定的本地项目材料', reason: '核对作者提供的实际使用材料' }); if (first) return first; }
       const input = { provider, purpose: 'editorial-room', batchId: candidate.batch_id, candidateId, maxOutputTokens: Math.min(3500, providerConfig.maxOutputTokens), jsonMode: false, tools: nativeToolDefinitions, nativeTools: true, webSearch: false, signal: modelSignal, messages: history };
       lastModelResult = nativeTools && providerSupportsToolCallStreaming(gateway, provider) && typeof gateway.streamComplete === 'function' ? await runGateway.streamComplete(input, () => {}, (text) => emit('assistant.thinking', { text })) : await runGateway.complete(input);
-      return { nativeTools: true, content: lastModelResult.content || '', toolCalls: lastModelResult.toolCalls };
+      return nativeModelTurn(lastModelResult);
     } });
   if (agent.type !== 'final') {
     const reply = '本轮已达到资料读取上限，请继续对话以完成编辑决策。';

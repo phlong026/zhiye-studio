@@ -1,8 +1,15 @@
+import { isDeepStrictEqual } from 'node:util';
 import crypto from 'node:crypto';
 import { runWithThinkingSink } from '../llm/gateway.mjs';
+import { classifyPipelineFailure } from '../../shared/domain/pipeline-failure.mjs';
+
+function logJobError(job, phase, error) {
+  console.error('[ai-job]', { jobId: job.id, batchId: job.batchId, type: job.type,
+    phase, code: error?.code || error?.name || 'UNKNOWN' });
+}
 
 export class AiJobManager {
-  constructor(store, gateway, config, { handlers = new Map(), batchLevelTypes = new Set(), onFailure = null } = {}) {
+  constructor(store, gateway, config, { handlers = new Map(), batchLevelTypes = new Set(), onFailure = null, failureContext = null } = {}) {
     this.store = store; this.gateway = gateway; this.config = config; this.jobs = new Map();
     this.pending = [];                 // 等待执行的任务 id（FIFO）
     this.running = new Map();          // 互斥键 -> 运行中任务 id
@@ -11,27 +18,40 @@ export class AiJobManager {
     this.handlers = handlers;
     this.batchLevelTypes = batchLevelTypes;
     this.onFailure = onFailure;
+    this.failureContextProvider = failureContext;
   }
 
   // 互斥键：批次级任务按批次互斥，候选级任务按候选互斥，二者互不阻塞。
   conflictKey(job) {
+    if (job.runOptions?.documentKind === 'daily-final' && job.type === 'article-image-pipeline') return `batch:${job.batchId}`;
     return this.batchLevelTypes.has(job.type) ? `batch:${job.batchId}` : `candidate:${job.candidateId ?? 'none'}`;
   }
 
-  start({ batchId, type, provider, force = false, candidateId = null, documentKind = null, mode = 'standard', focus = null, focuses = [], snapshotId = null, skillSelection = null, stageSelections = null, styleBrief = '', failureId = null, resumeFrom = '', imageDeliveryMode = null, replan = true, restartFromStart = false }) {
+  start({ batchId, type, provider, hotspotIds, force = false, candidateId = null, documentKind = null, mode = 'standard', focus = null, focuses = [], snapshotId = null, skillSelection = null, stageSelections = null, styleBrief = '', failureId = null, resumeFrom = '', imageDeliveryMode = null, replan = true, restartFromStart = false, autoReview = false, source = null, sourceEvents = null, sourceFocus = null, sourceRange = null, outputKind = 'article' }) {
     if (!this.store.getBatch(batchId)) throw new Error('批次不存在');
     if (!this.handlers.has(type)) throw new Error('未知 AI 任务');
-    const pending = [...this.jobs.values()].find((job) => job.batchId === batchId && job.type === type
-      && job.candidateId === candidateId && job.failureId === failureId && (job.status === 'running' || job.status === 'queued'));
-    if (pending) return pending;
-    this.gateway.resolve(provider);
+
     const resolvedMode = type === 'cover-image' ? 'ai-visual' : mode;
     const job = { id:crypto.randomUUID(),batchId,type,candidateId,failureId,provider:provider||this.gateway.config.defaultProvider,requestedProvider:provider||null,snapshotId,skillSelection,stageSelections,
       mode:resolvedMode,status:'queued',progress:'排队等待执行',logs:[],createdAt:new Date().toISOString(),
-      runOptions:{ force, candidateId, documentKind, ...(failureId != null ? { failureId } : {}), ...(resumeFrom ? { resumeFrom } : {}), ...(resolvedMode !== 'standard' ? { mode:resolvedMode } : {}), focus, focuses, ...(String(styleBrief||'').trim()?{styleBrief:String(styleBrief).trim()}:{}), ...(imageDeliveryMode ? { imageDeliveryMode } : {}), ...(type==='article-image-pipeline'?{replan:Boolean(replan),restartFromStart:Boolean(restartFromStart)}:{}) } };
-    this.jobs.set(job.id,job); this.store.createAiRun({id:job.id,batchId,type,provider:job.provider});
-    this.store.updateAiRun(job.id,{status:'queued',progress:'排队等待执行'});
-    if(type==='daily'&&Array.isArray(focuses)&&focuses.length)this.store.updateAiRun(job.id,{result_json:JSON.stringify({focuses})});
+      runOptions:{ ...(Array.isArray(hotspotIds) ? { hotspotIds } : {}), force, candidateId, documentKind, ...(failureId != null ? { failureId } : {}), ...(resumeFrom ? { resumeFrom } : {}), ...(resolvedMode !== 'standard' ? { mode:resolvedMode } : {}), focus, focuses, ...(source ? { source, sourceEvents, sourceFocus, sourceRange } : {}), ...(type === 'daily' && outputKind === 'social' ? { outputKind: 'social' } : {}), ...(String(styleBrief||'').trim()?{styleBrief:String(styleBrief).trim()}:{}), ...(imageDeliveryMode ? { imageDeliveryMode } : {}), ...(type==='article-image-pipeline'?{replan:Boolean(replan),restartFromStart:Boolean(restartFromStart)}:{}) } };
+    if (type === 'typeset') job.runOptions.autoReview = autoReview === true;
+    const pending = [...this.jobs.values()].find(active =>
+      (active.status === 'running' || active.status === 'queued') &&
+      active.batchId === batchId && active.type === type && active.provider === job.provider &&
+      active.requestedProvider === job.requestedProvider && active.snapshotId === snapshotId &&
+      isDeepStrictEqual(active.skillSelection, skillSelection) &&
+      isDeepStrictEqual(active.stageSelections, stageSelections) &&
+      isDeepStrictEqual(active.runOptions, job.runOptions));
+    if (pending) return pending;
+    this.gateway.resolve(provider);
+    try {
+      this.store.createAiRun({ id: job.id, batchId, type, provider: job.provider, queued: true, focuses, outputKind });
+    } catch (error) {
+      logJobError(job, 'enqueue', error);
+      throw error;
+    }
+    this.jobs.set(job.id,job);
     this.pending.push(job.id);
     this.tick();
     return job;
@@ -51,7 +71,15 @@ export class AiJobManager {
       this.activeCount += 1;
       job.abortController = new AbortController();
       job.status = 'running'; job.progress = '准备执行';
-      this.store.updateAiRun(job.id, { status: 'running', progress: '准备执行' });
+      try {
+        this.store.updateAiRun(job.id, { status: 'running', progress: '准备执行' });
+      } catch (error) {
+        this.running.delete(this.conflictKey(job));
+        this.activeCount -= 1;
+        this.recordUnexpectedFailure(job, error, 'start');
+        this.pruneTerminalJobs();
+        continue;
+      }
       // run() 当前会把业务异常落为 failed，但调度器仍必须兜住任何越过
       // run() 边界的拒绝（例如 onFailure、日志或收尾存储异常）。否则被忽略的
       // finally Promise 可能变成 unhandled rejection，Node 进程会直接退出。
@@ -61,20 +89,32 @@ export class AiJobManager {
           this.running.delete(this.conflictKey(job));
           this.activeCount = Math.max(0, this.activeCount - 1);
           this.pruneTerminalJobs();
-          try { this.tick(); } catch {}
+          try { this.tick(); } catch (error) { logJobError(job, 'dispatch', error); }
         })
-        .catch(() => {});
+        .catch(error => logJobError(job, 'cleanup', error));
     }
   }
 
-  recordUnexpectedFailure(job, error) {
+  recordUnexpectedFailure(job, error, phase = 'run') {
+    logJobError(job, phase, error);
     const message = error?.message || String(error || 'AI 任务异常退出');
+    const failure = classifyPipelineFailure(error, { ...this.failureContextFor(job), attempts: error?.attempts && typeof error.attempts === 'object' ? error.attempts : {} });
     job.status = 'failed';
-    job.error = message;
+    job.error = message; job.failure = failure;
     job.finishedAt = new Date().toISOString();
     try {
-      this.store.updateAiRun(job.id, { status: 'failed', error: message, progress: `失败：${message}` });
-    } catch {}
+      this.store.updateAiRun(job.id, { status: 'failed', error: message, progress: `失败：${message}`, failure_json: JSON.stringify(failure) });
+    } catch (err) { logJobError(job, 'persist-failure', err); }
+  }
+
+  failureContextFor(job) {
+    try {
+      const context = typeof this.failureContextProvider === 'function' ? this.failureContextProvider(job) : null;
+      return context && typeof context === 'object' ? context : { stage: job.type || '' };
+    } catch (error) {
+      logJobError(job, 'failure-context', error);
+      return { stage: job.type || '' };
+    }
   }
 
   pruneTerminalJobs(limit = 100) {
@@ -130,7 +170,7 @@ export class AiJobManager {
     if(last&&last.thinking){last.message=line;last.at=new Date().toISOString();}
     else{job.logs.push({at:new Date().toISOString(),message:line,thinking:true});if(job.logs.length>300)job.logs.shift();}
     job.progress=line;
-    try{this.store.updateAiRun(job.id,{progress:line});}catch{}
+    try{this.store.updateAiRun(job.id,{progress:line});} catch (error) { logJobError(job, 'thinking-progress', error); }
   }
 
   recordThinking(job,delta) {
@@ -160,7 +200,7 @@ export class AiJobManager {
       const result = await handler({ job, batch, maxAgeHours, options });
       if (job.abortController?.signal.aborted) throw job.abortController.signal.reason || new Error(job.cancelReason || '任务已取消');
       job.result=result; job.status='completed'; job.finishedAt=new Date().toISOString();
-      this.store.updateAiRun(job.id,{status:'completed',result_json:JSON.stringify(result),progress:job.progress});
+      this.store.updateAiRun(job.id,{status:'completed',result_json:JSON.stringify(result),progress:job.progress,failure_json:'{}'});
       if(persistHarnessRun){this.store.appendAgentRunEvent?.(harnessRunId,{type:'run.completed',stageId:'job'});this.store.saveAgentStep?.({agentRunId:harnessRunId,step:0,phase:'job_completed',summary:{type:job.type}});this.store.finishAgentRun?.(harnessRunId,{status:'completed',modelSteps:0,toolCalls:0});}
     } catch(error) {
       if (job.cancelRequested || job.abortController?.signal.aborted) {
@@ -175,8 +215,9 @@ export class AiJobManager {
         return;
       }
       if (this.onFailure) this.onFailure({ job, error });
-      job.status='failed'; job.error=error.message; job.finishedAt=new Date().toISOString(); this.log(job,`失败：${error.message}`);
-      this.store.updateAiRun(job.id,{status:'failed',error:error.message});
+      const failure=classifyPipelineFailure(error,{ ...this.failureContextFor(job), attempts: error?.attempts && typeof error.attempts === 'object' ? error.attempts : {} });
+      job.status='failed'; job.error=error.message; job.failure=failure; job.finishedAt=new Date().toISOString(); this.log(job,`失败：${error.message}`);
+      this.store.updateAiRun(job.id,{status:'failed',error:error.message,failure_json:JSON.stringify(failure)});
       if(persistHarnessRun){this.store.appendAgentRunEvent?.(harnessRunId,{type:'run.failed',stageId:'job',error:error.message});this.store.finishAgentRun?.(harnessRunId,{status:'failed',modelSteps:0,toolCalls:0,error:error.message});}
     }
     });

@@ -16,7 +16,7 @@
   --ui-theme-preview-dark-accent: #77b4df;
   --ink: #2f3a45;
   --ink-strong: #202b36;
-  --muted: #687581;
+  --muted: #5a6773;
   --line: rgba(47, 58, 69, .14);
   --shadow-button: rgba(47, 58, 69, .14);
   --surface-separator: var(--line);
@@ -28,7 +28,7 @@
   --yellow: #e8f0f8;
   --green: #4f896d;
   --success-strong: #356e59;
-  --blue: #4f86bd;
+  --blue: #326b9e;
   --blue-soft: #edf5fc;
   --success: var(--green);
   --success-soft: var(--mint);
@@ -59,8 +59,8 @@
   --chrome-focus: rgba(129,184,222,.64);
   --chrome-selection: rgba(77,143,196,.16);
   --chrome-selection-strong: rgba(77,143,196,.18);
-  --blue-dark: #3e719f;
-  --primary-hover-bg: #3e719f;
+  --blue-dark: #28577f;
+  --primary-hover-bg: #28577f;
   --ink-button-hover-surface: #394652;
   --blue-border-strong: rgba(77,143,196,.6);
   --disabled-surface: #c9ced3;
@@ -213,7 +213,6 @@
   --editor-daily-review-column-surface: rgba(231,207,118,.16);
   --editor-daily-selection-basket-border: #a99e85;
   --editor-daily-selection-basket-surface: rgba(231,197,91,.1);
-  --editor-document-actions-publication-meta-summary-text: #b7c3be;
   --editor-document-save-state-dirty-text: #f1ca67;
   --editor-document-save-state-error-text: #ff958b;
   --editor-document-save-state-saved-text: #9ed3ad;
@@ -257,10 +256,6 @@
   --editor-preflight-item-text: #8e541c;
   --editor-preflight-status-count-markdown-toolbar-surface: #b66a22;
   --editor-publication-filterbar-surface: rgba(246,241,229,.6);
-  --editor-publication-meta-summary-awaiting_metrics-text: #a8ddce;
-  --editor-publication-meta-summary-pending-text: #aeb9b5;
-  --editor-publication-meta-summary-registered-text: #ffe17b;
-  --editor-publication-meta-summary-reviewed-text: #8be0a9;
   --editor-publication-state-pending-text: #9b6a1d;
   --editor-publication-state-reviewed-text: #315f88;
   --editor-revision-diff-surface: #16191d;
@@ -764,6 +759,61 @@
   --topics-trace-row-marker-surface: #2d3433;
   --topics-trace-row-marker-text: #879490;
   --topics-trace-row-trace-row-marker-run-trace-list-trace-row-text: #81908b;
+  /* Workspace shell navigation rail (dark chrome, independent of the page theme). */
+  --nav-rail-item-ink: #cfdcd6;
+  --nav-rail-muted-ink: #91a89e;
+  --nav-rail-icon-ink: #d7e5de;
+  --nav-rail-icon-surface: rgba(255,255,255,.045);
+  --nav-rail-icon-border: rgba(255,255,255,.16);
+  --nav-rail-hover-surface: rgba(255,255,255,.07);
+  --nav-rail-hover-ink: #fffaf0;
+  --nav-rail-hover-muted-ink: #bed0c6;
+  --nav-rail-active-surface: #29453c;
+  --nav-rail-active-border: #415f56;
+  --nav-rail-active-ink: #fffdf4;
+  --nav-rail-active-icon-ink: #e8c578;
+  --nav-rail-active-icon-surface: rgba(255,255,255,.06);
+  --nav-rail-active-muted-ink: #c7d6cc;
+  --nav-rail-accent-surface: #e5bd67;
+  --nav-rail-focus: #e5bd67;
+  /* Shared status tones for record pills, daily overview badges and history rows. */
+  --status-success-border: #b9d3c3;
+  --status-success-surface: #edf5ef;
+  --status-success-ink: #355f4c;
+  --status-success-mark: #5c9478;
+  --status-warning-border: #e6d19b;
+  --status-warning-surface: #fff7e7;
+  --status-warning-ink: #7a5a14;
+  --status-warning-mark: #b59045;
+  --status-warning-subtle-surface: #fffbf2;
+  --status-danger-border: #e7c3bd;
+  --status-danger-surface: #fbefed;
+  --status-danger-ink: #9c3028;
+  --status-danger-mark: #b9483d;
+  --status-danger-subtle-surface: #fdf7f5;
+  --status-info-border: #b7cbea;
+  --status-info-surface: #eef4fc;
+  --status-info-ink: #2f5a8f;
+  --record-status-progress-border: #d6c294;
+  --record-status-progress-surface: #f6efde;
+  --record-status-progress-ink: #6f572e;
+  --record-flash-border: #c39845;
+  --record-flash-surface: #f7efdc;
+  --record-flash-ink: #6a5229;
+  --record-new-menu-shadow: rgba(20,35,28,.18);
+  /* Deliverable preview drawer and package badges. */
+  --deliverable-article-border: #e8c2b6;
+  --deliverable-article-surface: #f8e7e1;
+  --deliverable-article-ink: #9a432d;
+  --deliverable-social-border: #bdd8c7;
+  --deliverable-social-surface: #e4f0e8;
+  --deliverable-social-ink: #306347;
+  --deliverable-card-hover-shadow: rgba(24, 42, 35, .10);
+  --deliverable-backdrop-surface: rgba(16, 27, 23, .40);
+  --deliverable-drawer-shadow: rgba(14, 24, 20, .26);
+  --deliverable-preview-surface: #efeee8;
+  --deliverable-paper-surface: #ffffff;
+  --research-flow-node-link-hover-shadow: rgba(47, 58, 69, .10);
   /* Generated production palette tokens. */
   /* Generated system console palette tokens. */
   /* Generated editor palette tokens. */
@@ -781,13 +831,13 @@
   --surface-hover: #e5efeb;
   --ink: #2c4039;
   --ink-strong: #1e332c;
-  --muted: #65766f;
+  --muted: #52655c;
   --line: rgba(44, 64, 57, .14);
   --line-strong: rgba(44, 64, 57, .27);
-  --blue: #438b7a;
-  --success-strong: #326f5e;
-  --blue-dark: #326d60;
-  --primary-hover-bg: #326d60;
+  --blue: #326d60;
+  --success-strong: #2d6555;
+  --blue-dark: #285c50;
+  --primary-hover-bg: #28584c;
   --blue-soft: #e3f1ed;
   --focus: #438b7a;
   --focus-soft: #d9eee8;

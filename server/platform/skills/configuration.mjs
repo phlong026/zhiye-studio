@@ -3,12 +3,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteJson } from '../core/atomic-file.mjs';
 
-export const SYSTEM_GATES = Object.freeze([
+const SYSTEM_GATES = Object.freeze([
   'authorized_local_paths', 'authorized_external_write', 'no_arbitrary_code',
   'no_fabricated_sources', 'no_fabricated_experience',
 ]);
 
-export const DEFAULT_GATES = Object.freeze({
+const DEFAULT_GATES = Object.freeze({
   length:{ minVisibleChars:1300, maxVisibleChars:1800 },
   facts:{ unverifiedClaims:'error', missingAttribution:'error', modelSuggestionAsExperience:'error' },
   voice:{ firstPerson:'allow_with_author_source', personalTestClaim:'require_author_experience' },
@@ -195,6 +195,20 @@ export function evaluateConfiguredGates(config, { factBase = {}, output = '', vi
     if(Number.isFinite(max)&&visibleChars>max)add('warning',`可见字符 ${visibleChars} 超过配置上限 ${max}`);
   }
   return {pass:!issues.some((item)=>item.level==='error'),issues:issues.filter((item)=>item.level==='error'),warnings:issues.filter((item)=>item.level==='warning')};
+}
+
+/**
+ * 把配置门禁的问题合入已有内容质量结果。配置门禁失败属于可恢复的待审状态：
+ * 保留已生成稿件并给出问题，而不是在保存终稿前抛异常。
+ */
+export function mergeConfiguredGateIssues(quality = {}, configuredGate = {}) {
+  if (!configuredGate || configuredGate.pass !== false) return quality;
+  return {
+    ...quality,
+    pass: false,
+    issues: [...(Array.isArray(quality.issues) ? quality.issues : []), ...(Array.isArray(configuredGate.issues) ? configuredGate.issues : [])],
+    configuredGate: { pass: false, issues: configuredGate.issues || [], warnings: configuredGate.warnings || [] },
+  };
 }
 
 export function configuredRepairAttempts(config, fallback = 1) {

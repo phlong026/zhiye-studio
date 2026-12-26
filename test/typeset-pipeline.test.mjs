@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { writeArticleImagePlan } from '../server/features/articles/application/image-workflow.mjs';
+import crypto from 'node:crypto';
 import { skipBrowser } from './helpers/tiers.mjs';
 import os from 'node:os';
 import path from 'node:path';
-import { markdownToHtml, runTypesetPipeline, TYPESET_STAGE_CONTRACT, enforceWechatFlowLayout, extractHtmlModelOutput, htmlPreservesStructure } from '../server/features/articles/application/typeset-pipeline.mjs';
+import { markdownToHtml, runTypesetPipeline, TYPESET_STAGE_CONTRACT, enforceWechatFlowLayout, extractHtmlModelOutput, htmlPreservesStructure, htmlHasMalformedAttributes, htmlDraftIsWellFormed } from '../server/features/articles/application/typeset-pipeline.mjs';
 import { loadSkillBundle } from '../server/platform/llm/skill-runtime.mjs';
 
 test('项目排版总技能声明与执行器使用相同的六阶段契约', () => {
@@ -103,7 +105,7 @@ test('模型 HTML 响应会剥离说明文字和 Markdown 围栏', () => {
   assert.doesNotMatch(html, /以下是|```/);
 });
 
-function createTypesetFixture(t, markdown = '# 测试文章\n\n## 一个判断\n\n这是正文，包含**重点**。\n') {
+function createTypesetFixture(t, markdown = '# 测试文章\n\n## 一个判断\n\n这是正文，包含**重点**。\n', typesetHtml = '') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'write-assistant-typeset-'));
   t.after(() => fs.rmSync(root, { recursive:true, force:true }));
   const workdir = path.join(root, 'articles', '2026-07-19-c01');
@@ -114,6 +116,9 @@ function createTypesetFixture(t, markdown = '# 测试文章\n\n## 一个判断\n
   const store = {
     getCandidate: () => ({ id:1, batch_id:'batch-1', candidate_id:'C01' }),
     getBatch: () => ({ id:'batch-1', batch_date:'2026-07-19' }),
+    getDocument: (batchId, candidateId, kind) => kind === 'final' ? { id: 1, batch_id: 'batch-1', candidate_row_id: 1, kind: 'final', title: '测试文章',
+      content: markdown, file_path: path.join(workdir, '09-FINAL.md'), status: 'finalized', review_state: 'passed',
+      reviewed_content_hash: crypto.createHash('sha256').update(markdown, 'utf8').digest('hex') } : null,
     upsertArtifact: (item) => artifacts.push(item), updateBatch: () => {}, updateModelCall: () => {},
   };
   const gateway = {
@@ -122,11 +127,23 @@ function createTypesetFixture(t, markdown = '# 测试文章\n\n## 一个判断\n
       modelRequests.push(request);
       return request.purpose === 'magazine-design'
         ? ({ content:JSON.stringify({ schemeMarkdown:'# 设计方案', tokens:{ schema_version:1, colors:{ background:'#FFFFFF', accent:'#C4473A', text:'#202522', muted:'#6C736E' }, typography:{ body_px:16, line_height:1.8, h2_px:22 }, spacing:{ section_px:30, paragraph_px:16 }, image:{ radius_px:0, caption_px:13 } } }), finishReason:'stop', callId:1 })
-        : ({ content:'<!doctype html><html><head><style>article{width:720px;max-width:720px;margin:0 auto}</style></head><body><article><h1>测试文章</h1><h2>一个判断</h2><p>这是正文，包含<strong>重点</strong>。</p></article></body></html>', finishReason:'stop', callId:2 });
+        : ({ content:typesetHtml || '<!doctype html><html><head><style>article{width:720px;max-width:720px;margin:0 auto}</style></head><body><article><h1>测试文章</h1><h2>一个判断</h2><p>这是正文，包含<strong>重点</strong>。</p></article></body></html>', finishReason:'stop', callId:2 });
     },
   };
   return { root, artifacts, modelRequests, store, gateway };
 }
+
+test('排版读取独立配图规划并保留终稿审核内容', async t => {
+  const { root, store, gateway } = createTypesetFixture(t);
+  const finalPath = store.getDocument('batch-1',1,'final').file_path;
+  const source = fs.readFileSync(finalPath,'utf8');
+  writeArticleImagePlan(path.dirname(finalPath),source,source+'\n\n配图规划附注。\n');
+  const result = await runTypesetPipeline({gateway,store,batchId:'batch-1',candidateId:1,provider:'fake',
+    workspaceRoot:root,skillsWorkspaceRoot:process.cwd(),draftMode:'deterministic',imageDeliveryMode:'local'});
+  assert.match(fs.readFileSync(result.finalHtml,'utf8'),/配图规划附注/);
+  assert.equal(fs.readFileSync(finalPath,'utf8'),source);
+  assert.equal(fs.readFileSync(path.join(path.dirname(finalPath),'09-FINAL.images.md'),'utf8'),source+'\n\n配图规划附注。\n');
+});
 
 test('确定性回退按本篇设计 Tokens 排版，并跳过浏览器内联化', async (t) => {
   const { root, artifacts, modelRequests, store, gateway } = createTypesetFixture(t);
@@ -157,7 +174,14 @@ test('批次级早报无需候选ID即可进入公众号排版', async (t) => {
   const { root, artifacts, store, gateway } = createTypesetFixture(t);
   const dailyDir=path.join(root,'articles','batch-1','daily');
   fs.mkdirSync(dailyDir,{recursive:true});
-  fs.writeFileSync(path.join(dailyDir,'03-FINAL.md'),'# 今日早报\n\n## 主线\n\n这是批次早报正文。','utf8');
+  const dailyContent='# 今日早报\n\n## 主线\n\n这是批次早报正文。';
+  fs.writeFileSync(path.join(dailyDir,'03-FINAL.md'),dailyContent,'utf8');
+  const articleDocument = store.getDocument;
+  store.getDocument = (batchId, candidateId, kind) => kind === 'daily-final'
+    ? { id: 2, batch_id: 'batch-1', candidate_row_id: null, kind: 'daily-final', title: '今日早报', content: dailyContent,
+      file_path: path.join(dailyDir, '03-FINAL.md'), status: 'finalized', review_state: 'passed',
+      reviewed_content_hash: crypto.createHash('sha256').update(dailyContent, 'utf8').digest('hex') }
+    : articleDocument(batchId, candidateId, kind);
   store.getCandidate=()=>null;
   const result=await runTypesetPipeline({gateway,store,batchId:'batch-1',candidateId:null,documentKind:'daily-final',provider:'fake',workspaceRoot:root,skillsWorkspaceRoot:process.cwd()});
   assert.match(result.workdir,/daily$/);
@@ -178,6 +202,64 @@ test('draftMode llm 保留模型初稿路径并走浏览器内联化', async (t)
   assert.deepEqual(executions.map((item) => item.stage), ['rendered','design','images','draft','normalized','gate']);
   assert.deepEqual(modelRequests.map((item) => item.purpose), ['magazine-design', 'typeset-html']);
   assert.match(modelRequests.find((item) => item.purpose === 'typeset-html').messages[0].content, /## SKILL: wechat-md-to-draft/);
+});
+
+test('排版页选择的模型写入本次快照并覆盖阶段路由的设计阶段', async (t) => {
+  const { root, store, gateway } = createTypesetFixture(t);
+  gateway.config = { defaultProvider:'fake', providers:{
+    fake:{ model:'fake-model' }, fast:{ model:'fast-model' }, alt:{ model:'alt-model' },
+  } };
+  gateway.stageModelConfig = () => ({ typeset:'deterministic', 'typeset.design':'fast', 'typeset.html-llm':'fast' });
+  let saved = null;
+  store.saveGenerationSnapshot = ({ snapshot }) => { saved = snapshot; return { id:77 }; };
+  await runTypesetPipeline({ gateway, store, batchId:'batch-1', candidateId:1, provider:'alt',
+    workspaceRoot:root, skillsWorkspaceRoot:process.cwd(), draftMode:'deterministic' });
+  assert.equal(saved.modelProvider, 'alt');
+  assert.equal(saved.stageModels['typeset.design'], 'alt');
+  assert.deepEqual(saved.stageModelsResolved['typeset.design'], { provider:'alt', model:'alt-model', disabled:false });
+  assert.equal(saved.stageModels['typeset.html-llm'], 'fast', '未使用模型初稿时保留原阶段路由');
+});
+
+test('排版页选择的模型覆盖 HTML 初稿阶段的模型路由', async (t) => {
+  if (skipBrowser(t)) return;
+  const { root, store, gateway } = createTypesetFixture(t);
+  gateway.config = { defaultProvider:'fake', providers:{
+    fake:{ model:'fake-model' }, fast:{ model:'fast-model' }, alt:{ model:'alt-model' },
+  } };
+  gateway.stageModelConfig = () => ({ typeset:'deterministic', 'typeset.design':'fast', 'typeset.html-llm':'fast' });
+  let saved = null;
+  store.saveGenerationSnapshot = ({ snapshot }) => { saved = snapshot; return { id:78 }; };
+  await runTypesetPipeline({ gateway, store, batchId:'batch-1', candidateId:1, provider:'alt',
+    workspaceRoot:root, skillsWorkspaceRoot:process.cwd(), draftMode:'llm' });
+  assert.equal(saved.stageModels['typeset.design'], 'alt');
+  assert.equal(saved.stageModels['typeset.html-llm'], 'alt');
+  assert.deepEqual(saved.stageModelsResolved['typeset.html-llm'], { provider:'alt', model:'alt-model', disabled:false });
+});
+
+test('排版初稿门禁识别中文弯引号属性，不误伤正文中文引号', () => {
+  const malformed = '<img src=“https://img.example/a.png” alt=“展示“模型优先”关系” style=“width:100%”>';
+  assert.equal(htmlHasMalformedAttributes(malformed), true);
+  assert.equal(htmlDraftIsWellFormed(malformed), false);
+  assert.equal(htmlHasMalformedAttributes('<img src="https://img.example/a.png" alt="展示“模型优先”关系" style="width:100%">'), false, '合法属性内的中文引号必须保留');
+  assert.equal(htmlHasMalformedAttributes('<p>正文里的 x=“y” 与“模型优先”都只是文字。</p>'), false, '正文里的等号+中文引号不是属性');
+  assert.equal(htmlHasMalformedAttributes('<a href=“https://example.com/a”>来源</a>'), true);
+  assert.equal(htmlDraftIsWellFormed('<a href="https://example.com/a">来源</a>'), true);
+});
+
+test('AI 排版初稿使用弯引号属性时回退确定性渲染，链接与图片地址保持 ASCII 引号', async (t) => {
+  if (skipBrowser(t)) return;
+  const markdown = '# 测试文章\n\n## 一个判断\n\n这是正文，包含**重点**。\n\n[来源](https://example.com/source)\n';
+  const badHtml = '<!doctype html><html><head><style>article{width:720px;margin:0 auto}</style></head><body><article><h1>测试文章</h1><h2>一个判断</h2><p>这是正文，包含<strong>重点</strong>。</p><a href=“https://example.com/source”>来源</a></article></body></html>';
+  const { root, artifacts, store, gateway } = createTypesetFixture(t, markdown, badHtml);
+  const result = await runTypesetPipeline({ gateway, store, batchId:'batch-1', candidateId:1, provider:'fake', workspaceRoot:root, skillsWorkspaceRoot:process.cwd(), draftMode:'llm' });
+  const draft = fs.readFileSync(path.join(result.workdir, 'article.ai.draft.html'), 'utf8');
+  assert.match(draft, /<a[^>]*href="https:\/\/example\.com\/source"/, '确定性初稿的链接必须使用 ASCII 属性引号');
+  assert.doesNotMatch(draft, /href=“|src=“/, '初稿不能保留弯引号定界的属性');
+  const executions = JSON.parse(fs.readFileSync(result.stageExecutions, 'utf8'));
+  assert.match(executions.find((item) => item.stage === 'draft').detail, /非法属性引号/);
+  const html = fs.readFileSync(result.finalHtml, 'utf8');
+  assert.match(html, /href="https:\/\/example\.com\/source"/);
+  assert.ok(artifacts.some((item) => item.name === 'article.ai.html'));
 });
 
 test('Mermaid 转图后必须上传 CDN 才能继续排版', { timeout: 180000 }, async (t) => {
@@ -248,17 +330,23 @@ test('仅本地图片占位符可进入公众号 HTML 且保留图片结构', ()
 test('统计卡在排版阶段自动生成，不需要工作台逐张点击', async (t) => {
   const markdown = '# 测试文章\n\n正文。\n\n<!-- IMG:资料:01 | 内容:四周统计 | 建议位置:“正文。”段后 | 比例:16:9 | 出处:工作台自动生成 | 版权:无需授权 -->\n<!-- IMG-DATA:资料:01 {"kind":"datacard","title":"四周统计","items":[{"label":"周期","value":"4 周"},{"label":"任务","value":"86 项"}]} -->\n';
   const { root, store, gateway } = createTypesetFixture(t, markdown);
+  const {selectDesign} = await import('../server/features/articles/application/infographic-design.mjs');
+  const {parseImagePlaceholders} = await import('../server/features/articles/application/image-workflow.mjs');
+  const design = selectDesign(parseImagePlaceholders(markdown)[0].generate,{layout:'versus'});
+  const manifestPath = path.join(root,'articles','2026-07-19-c01','image-assets.json');
+  fs.writeFileSync(manifestPath,JSON.stringify({version:1,items:{'资料:01':{generation:{design}}}}));
   const calls = [];
   await assert.rejects(
     runTypesetPipeline({
       gateway, store, batchId:'batch-1', candidateId:1, provider:'fake',
       workspaceRoot:root, skillsWorkspaceRoot:process.cwd(), autoUploadGeneratedImages:false,
-      generateArticleImageFn: async ({ workdir, slotId, generate, tokens }) => {
+      generateArticleImageFn: async ({ workdir, slotId, generate, tokens, design: saved }) => {
+        assert.deepEqual(saved,design);
         calls.push({ slotId, kind:generate.kind, colors:tokens.colors });
         const localPath = path.join(workdir, 'images', '资料-01.png');
         fs.mkdirSync(path.dirname(localPath), { recursive:true });
         fs.writeFileSync(localPath, 'fake-png');
-        return { localPath };
+        return { localPath, design:selectDesign(generate,saved) };
       },
     }),
     /配图尚未就绪：资料:01/,
@@ -269,6 +357,7 @@ test('统计卡在排版阶段自动生成，不需要工作台逐张点击', as
     codeBackground:'#FFFFFF',
   } }]);
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'articles', '2026-07-19-c01', 'image-assets.json'), 'utf8'));
+  assert.deepEqual(manifest.items['资料:01'].generation.design,design);
   assert.equal(manifest.items['资料:01'].generated, true);
   assert.equal(manifest.items['资料:01'].source, '排版阶段确定性生成（正文数据）');
 });
@@ -322,4 +411,32 @@ test('结构保真检查对含 HTML 特殊字符（引号）的标题不误判',
   const html = markdownToHtml(markdown, {});
   assert.match(html, /政策变轨/);
   assert.equal(htmlPreservesStructure(markdown, html), true, '含引号标题渲染后转义，仍应判定结构保留');
+});
+
+test('排版复用前置视觉方案，按新主题重绘已有机制图并保留来源，再次排版跳过同版图片', async t => {
+  const { ensureArticleDesign } = await import('../server/features/articles/application/article-design.mjs');
+  const { imageVersion } = await import('../server/features/articles/application/article-image-generator.mjs');
+  const markdown = '# 测试文章\n\n正文。\n\n<!-- IMG:资料:01 | 内容:机制 | 建议位置:“正文。”段后 | 比例:16:9 | 出处:工作台自动生成 | 版权:无需授权 -->\n';
+  const {root,store,gateway,modelRequests}=createTypesetFixture(t,markdown);
+  const workdir=path.join(root,'articles','2026-07-19-c01');
+  await ensureArticleDesign({workdir,markdown,gateway,store,workspaceRoot:process.cwd(),provider:'fake'});
+  const localPath=path.join(workdir,'diagram.png');
+  fs.writeFileSync(localPath,'previous');
+  const manifest=path.join(workdir,'image-assets.json');
+  const spec={kind:'diagram',nodes:[{id:'a'},{id:'b'}],edges:[{from:'a',to:'b'}]};
+  fs.writeFileSync(manifest,JSON.stringify({version:1,items:{'资料:01':{localPath,generated:true,source:'原始出处',generation:{mode:'diagram',spec}}}}));
+  let draws=0;
+  const run=()=>runTypesetPipeline({gateway,store,batchId:'batch-1',candidateId:1,provider:'fake',
+    workspaceRoot:root,skillsWorkspaceRoot:process.cwd(),draftMode:'deterministic',imageDeliveryMode:'local',
+    generateArticleImageFn:async ({generate,tokens,ratio})=>{
+      draws++;
+      assert.deepEqual(generate,spec);
+      const design={layout:'flow'};
+      return {localPath,design,imageVersion:imageVersion(generate,ratio,tokens,design)};
+    }});
+  await run();
+  await run();
+  assert.equal(draws,1);
+  assert.equal(modelRequests.length,1);
+  assert.equal(JSON.parse(fs.readFileSync(manifest)).items['资料:01'].source,'原始出处');
 });

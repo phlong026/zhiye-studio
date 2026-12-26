@@ -1,5 +1,7 @@
-import { bindGenerationSnapshot, createRequestHarnessGateway, prepareSkillRun, resolveSkillToolPolicy } from '../../skills/pipeline-runtime.mjs';
-import { SOCIAL_CARD_BEAUTIFY_HTML, SOCIAL_CARD_BEAUTIFY_OUTPUT, aiVisualPageCountPolicy, auditSocialCardHtmlFit, buildSocialCardFactEnvelope, buildSocialCardStoryboardSystemPrompt, enrichEventAnalysis, eventGroupsForCandidate, socialStoryboardSkillForMaterialType, toLegacySocialCardPromptInput, validateAiVisualScreenshotSet, validateSocialCardCopy } from '../../../features/social-cards/index.mjs';
+import { editorialPlan, visualBrief } from '../../../features/social-cards/application/social-visual-editorial.mjs';
+import { bindGenerationSnapshot, bindPipelineHarnessGateway, createRequestHarnessGateway, prepareSkillRun, resolveSkillToolPolicy } from '../../skills/pipeline-runtime.mjs';
+import { SOCIAL_CARD_BEAUTIFY_HTML, SOCIAL_CARD_BEAUTIFY_OUTPUT, aiVisualPageCountPolicy, auditSocialCardHtmlFit, reviewSocialDelivery, repairCss, buildSocialCardFactEnvelope, buildSocialCardStoryboardSystemPrompt, enrichEventAnalysis, eventGroupsForCandidate, socialStoryboardSkillForMaterialType, toLegacySocialCardPromptInput, validateAiVisualScreenshotSet, validateSocialCardCopy } from '../../../features/social-cards/index.mjs';
+import { candidateRepositoryUrls, inspectCandidateRepositories, repositoryReadmesMarkdown } from '../../../features/social-cards/index.mjs';
 import { listSocialCardStageSkillSlots, resolveSocialCardStageSkills } from '../../skills/entry-routing.mjs';
 import { requestGitHubJson } from '../../plugin-sdk/github-client.mjs';
 import { pipeFile } from '../route-helpers.mjs';
@@ -11,13 +13,9 @@ import { buildSocialCardReflowPreview } from '../../../features/social-cards/ren
 import { normalizeSocialCardPageTitle } from '../../../features/social-cards/rendering/social-card-title.mjs';
 import { socialCardPageBudget, socialCardPageBudgetMessage } from '../../../features/social-cards/rendering/social-card-page-budget.mjs';
 import { parseModelJson } from '../../llm/model-json.mjs';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { resolveSkillFile } from '../../llm/skill-runtime.mjs';
 import { randomUUID } from 'node:crypto';
 import { rankSocialCardVisualParadigms, resolveSocialCardParadigmSelection, getSocialCardVisualParadigm, socialCardStoryboardFingerprint } from '../../../shared/domain/social-card-visual-paradigms.mjs';
 
-const execFileAsync = promisify(execFile);
 
 const SOCIAL_CARD_ENTRY_POINTS=Object.freeze({
   repository:'social-tool',
@@ -25,13 +23,7 @@ const SOCIAL_CARD_ENTRY_POINTS=Object.freeze({
   custom:'social-custom',
 });
 const eventBackedContentType=(contentType)=>contentType==='event';
-const storyboardListPageItemCounts=(cardPlan)=>Array.isArray(cardPlan)?cardPlan.map((page)=>{
-  const blocks=Array.isArray(page?.content_blocks)?page.content_blocks:Array.isArray(page?.contentBlocks)?page.contentBlocks:[];
-  return blocks.reduce((total,block)=>{
-    const items=Array.isArray(block?.items)?block.items:[];
-    return ['list','steps','checklist'].includes(String(block?.type||'').toLowerCase())&&items.length>=3?total+items.length:total;
-  },0);
-}):[];
+
 
 function socialStructureContext(channelMode, contentType) {
   return { capabilities:getSocialCardTemplateCapabilities({channelMode,contentType}) };
@@ -48,6 +40,13 @@ function invalidateSocialCardArtifacts({writeUtf8, workspaceDir, reason}) {
   for (const name of ['layout-report.json', 'card-plan-reflow.json']) {
     try { writeUtf8(path.join(workspaceDir, name), payload); } catch {}
   }
+}
+
+function readVisualGate(dir,{fs,path}) {
+  const file = path.join(dir,'ai-beautified-delivery-gate.json');
+  if (!fs.existsSync(file)) return null;
+  try { return JSON.parse(fs.readFileSync(file,'utf8')); }
+  catch { return {status:'blocked',reason:'视觉交付报告无法读取'}; }
 }
 
 export async function handleSocialCardRoutes(context) {
@@ -80,16 +79,17 @@ export async function handleSocialCardRoutes(context) {
     const read=(name,fallback='')=>{const file=path.join(workspace.dir,name);if(!fs.existsSync(file))return fallback;return fs.readFileSync(file,'utf8');};
     const parse=(name,fallback)=>{try{return JSON.parse(read(name));}catch{return fallback;}};
     const images=workspace.files.filter((file)=>file.name.startsWith('output/')).map((file,index)=>({index:index+1,name:path.basename(file.name),url:`/api/candidates/${candidate.id}/social-cards/files/${encodeURIComponent(file.name)}`,downloadUrl:`/api/candidates/${candidate.id}/social-cards/files/${encodeURIComponent(file.name)}?download=1`,size:fs.statSync(file.path).size}));
-    const beautifiedImages=workspace.files.filter((file)=>file.name.startsWith('ai-beautified-output/')).map((file,index)=>({index:index+1,name:path.basename(file.name),url:`/api/candidates/${candidate.id}/social-cards/files/${encodeURIComponent(file.name)}`,downloadUrl:`/api/candidates/${candidate.id}/social-cards/files/${encodeURIComponent(file.name)}?download=1`,size:fs.statSync(file.path).size}));
+    const beautifyDeliveryGate=readVisualGate(workspace.dir,context);
+    const blocked = beautifyDeliveryGate?.status==='blocked';
+    const beautifiedImages=blocked ? [] : workspace.files.filter((file)=>file.name.startsWith('ai-beautified-output/')).map((file,index)=>({index:index+1,name:path.basename(file.name),url:`/api/candidates/${candidate.id}/social-cards/files/${encodeURIComponent(file.name)}`,downloadUrl:`/api/candidates/${candidate.id}/social-cards/files/${encodeURIComponent(file.name)}?download=1`,size:fs.statSync(file.path).size}));
     const beautifyReport=parse('ai-beautify-report.json',null);
     const beautifyStages=parse('social-card-ai-visual-stage-executions.json',null);
-    const beautifyDeliveryGate=parse('ai-beautified-delivery-gate.json',null);
     const designScheme=parse('social-design-scheme.json',null);
     const designSchemeUrl=fs.existsSync(path.join(workspace.dir,'social-design-scheme.md'))?`/api/candidates/${candidate.id}/social-cards/files/social-design-scheme.md`:'';
     const copyText=read('copy.txt');
     const publishTitle=read('publish-title.txt').trim()||copyText.match(/^(?:公众号发布标题|小红书笔记标题)\s*[:：]\s*(.+)$/m)?.[1]?.trim()||'';
     const publishTitleLabel=socialChannelMode(candidate)==='xiaohongshu'?'小红书笔记标题':'公众号发布标题';
-    return json(response,200,{candidateId:candidate.id,code:candidate.candidate_id,title:candidate.hotspot_title,ready:images.length>0||beautifiedImages.length>0,images,beautifiedImages,copy:copyText,publishTitle,publishTitleLabel,facts:read('fact-sheet.md'),cardPlan:parse('card-plan.json',{}),layout:parse('layout-report.json',{}),delivery:parse('delivery-report.json',{}),beautifyReport,beautifyStages,beautifyDeliveryGate,designScheme:designScheme?{id:designScheme.id,audit:designScheme.audit,visualDirection:designScheme.designScheme?.visualDirection||''}:null,designSchemeUrl,contentPlanAdjustments:parse('social-card-content-plan-adjustments.json',null),factIndex:parse('social-card-fact-index.json',null),templateMetrics:parse('social-template-metrics.json',null),templateStats:store.socialTemplateMetricsStats?.()||null,htmlUrl:fs.existsSync(path.join(workspace.dir,'my-design.html'))?`/api/candidates/${candidate.id}/social-cards/files/my-design.html`:'',beautifiedHtmlUrl:fs.existsSync(path.join(workspace.dir,'ai-beautified.html'))?`/api/candidates/${candidate.id}/social-cards/files/ai-beautified.html`:'',bundleUrl:images.length||beautifiedImages.length?`/api/candidates/${candidate.id}/social-cards/download`:''});
+    return json(response,200,{candidateId:candidate.id,code:candidate.candidate_id,title:candidate.hotspot_title,ready:images.length>0||beautifiedImages.length>0,images,beautifiedImages,copy:copyText,publishTitle,publishTitleLabel,facts:read('fact-sheet.md'),cardPlan:parse('card-plan.json',{}),layout:parse('layout-report.json',{}),delivery:parse('delivery-report.json',{}),beautifyReport,beautifyStages,beautifyDeliveryGate,designScheme:designScheme?{id:designScheme.id,audit:designScheme.audit,visualDirection:designScheme.designScheme?.visualDirection||''}:null,designSchemeUrl,contentPlanAdjustments:parse('social-card-content-plan-adjustments.json',null),factIndex:parse('social-card-fact-index.json',null),templateMetrics:parse('social-template-metrics.json',null),templateStats:store.socialTemplateMetricsStats?.()||null,htmlUrl:fs.existsSync(path.join(workspace.dir,'my-design.html'))?`/api/candidates/${candidate.id}/social-cards/files/my-design.html`:'',beautifiedHtmlUrl:!blocked&&fs.existsSync(path.join(workspace.dir,'ai-beautified.html'))?`/api/candidates/${candidate.id}/social-cards/files/ai-beautified.html`:'',bundleUrl:images.length||beautifiedImages.length?`/api/candidates/${candidate.id}/social-cards/download`:''});
   }
   const externalSocialSubmitMatch = pathname.match(/^\/api\/candidates\/(\d+)\/social-cards\/external$/);
   const externalSocialAuditMatch = pathname.match(/^\/api\/candidates\/(\d+)\/social-cards\/external\/audit$/);
@@ -137,10 +137,8 @@ export async function handleSocialCardRoutes(context) {
     try {
       const selectedPage=input.page==null?null:Number(input.page);
       if(selectedPage!=null&&(!Number.isInteger(selectedPage)||selectedPage<1||selectedPage>pageCount))return json(response,400,{error:`page 必须是 1–${pageCount} 之间的整数`});
-      const pageRoles=Array.isArray(cardPlan)?cardPlan.map((entry)=>entry?.role||entry?.kind||''):[];
-      const listPageItemCounts=storyboardListPageItemCounts(cardPlan);
-      const report=await auditSocialCardHtmlFit({htmlPath:tempPath,width:375,height:667,page:selectedPage,pageRoles,listPageItemCounts,designScheme:input.designScheme,storyboardPages:cardPlan,expectedParadigmId:paradigmSelection.id,requireDesignScheme:true,includeContactSheet:selectedPage==null});
-      return json(response,report.valid?200:422,{candidateId:candidate.id,valid:report.valid,pageCount,checkedPage:selectedPage,canvas:report.canvas,issues:report.issues,pages:report.pages,designConformance:report.designConformance,previewImageBase64:report.previewImageBase64});
+      const report=await auditSocialCardHtmlFit({htmlPath:tempPath,width:375,height:667,page:selectedPage,designScheme:input.designScheme,storyboardPages:cardPlan,expectedParadigmId:paradigmSelection.id,requireDesignScheme:true,includeContactSheet:selectedPage==null});
+      return json(response,report.valid?200:422,{candidateId:candidate.id,valid:report.valid,pageCount,checkedPage:selectedPage,suggestedCss:selectedPage ? repairCss(report,selectedPage) : undefined,canvas:report.canvas,issues:report.issues,blockingIssues:report.blockingIssues,advisories:report.advisories,pages:report.pages,designConformance:report.designConformance,previewImageBase64:report.previewImageBase64});
     } catch(error) { return json(response,422,{candidateId:candidate.id,valid:false,error:`图文浏览器审计失败：${error.message}`}); }
     finally { fs.rmSync(tempPath,{force:true}); }
   }
@@ -169,20 +167,32 @@ export async function handleSocialCardRoutes(context) {
     const workspace = socialCardFiles(batch,candidate);
     const tempHtmlPath = path.join(workspace.dir, '.external-ai-beautified.pending.html');
     fs.mkdirSync(workspace.dir,{recursive:true});
+    const pendingOutputDir = fs.mkdtempSync(path.join(workspace.dir,'.external-review-'));
+    const imagePaths = [];
+    const capturePage = (page,png) => {
+      const target = path.join(pendingOutputDir,'page-'+String(page).padStart(2,'0')+'.png');
+      fs.writeFileSync(target,png);
+      imagePaths.push(target);
+    };
     writeUtf8(tempHtmlPath,html);
     try {
-      const pageRoles = Array.isArray(cardPlan) ? cardPlan.map((entry) => entry?.role || entry?.kind || '') : [];
-      const listPageItemCounts = storyboardListPageItemCounts(cardPlan);
-      const visualAudit = await auditSocialCardHtmlFit({htmlPath:tempHtmlPath,width:375,height:667,pageRoles,listPageItemCounts,designScheme:input.designScheme,storyboardPages:cardPlan,expectedParadigmId:paradigmSelection.id,requireDesignScheme:true});
-      if (!visualAudit.valid) return json(response,422,{error:'图文浏览器布局审计未通过',issues:visualAudit.issues});
-      const screenshotSkill = resolveSkillFile({workspaceRoot:root,skillName:'html-pages-to-images',relativePath:'index.js'});
+      const visualAudit = await auditSocialCardHtmlFit({htmlPath:tempHtmlPath,capturePage,width:375,height:667,designScheme:input.designScheme,storyboardPages:cardPlan,expectedParadigmId:paradigmSelection.id,requireDesignScheme:true});
+      const blocked = visualAudit.blockingIssues.length > 0;
+      const rejectAudit = () => json(response,422,{error:'图文浏览器布局审计未通过',issues:visualAudit.issues,blockingIssues:visualAudit.blockingIssues,advisories:visualAudit.advisories,modelReview:visualAudit.modelReview});
+      if (blocked && (!store.getExtensionSetting?.('system','llm-stage-routing')?.value?.socialVisionProvider ||
+          visualAudit.pages.length !== pageCount || visualAudit.blockingIssues.some(issue=>!issue.page || issue.code==='PAGE_STYLE_DEGRADED'))) return rejectAudit();
       const outputDir = path.join(workspace.dir,SOCIAL_CARD_BEAUTIFY_OUTPUT);
-      const pendingOutputDir = path.join(workspace.dir,'.external-ai-beautified-output.pending');
-      fs.rmSync(pendingOutputDir,{recursive:true,force:true});
-      await execFileAsync(process.execPath,[screenshotSkill,'--htmlFile',tempHtmlPath,'--outputDir',pendingOutputDir,'--selector','.page','--pageWidth','375','--pageHeight','667','--deviceScaleFactor','3'],{cwd:root,windowsHide:true,timeout:120_000,maxBuffer:2_000_000});
-      const imagePaths = fs.readdirSync(pendingOutputDir).filter((name)=>name.toLowerCase().endsWith('.png')).sort().map((name)=>path.join(pendingOutputDir,name));
       const screenshotCheck = validateAiVisualScreenshotSet(imagePaths,pageCount);
       if (!screenshotCheck.valid) { fs.rmSync(pendingOutputDir,{recursive:true,force:true}); return json(response,422,{error:'图文截图校验未通过',issues:screenshotCheck.issues}); }
+      await reviewSocialDelivery({
+        gateway:bindPipelineHarnessGateway(models,{store,entryPoint:'social-card-external-review'}),
+        store,batchId:candidate.batch_id,candidateId:candidate.id,stories:cardPlan,
+        designScheme:input.designScheme,visible:visualAudit.pages.map(page=>page.visibleText),imagePaths,audit:visualAudit,
+      });
+      if (blocked) {
+        fs.rmSync(pendingOutputDir,{recursive:true,force:true});
+        return rejectAudit();
+      }
       const htmlPath = path.join(workspace.dir,SOCIAL_CARD_BEAUTIFY_HTML);
       fs.renameSync(tempHtmlPath,htmlPath);
       fs.rmSync(outputDir,{recursive:true,force:true});
@@ -206,16 +216,20 @@ export async function handleSocialCardRoutes(context) {
       return json(response,200,{candidateId:candidate.id,status:'passed',pageCount,images:imagePaths.length,html:SOCIAL_CARD_BEAUTIFY_HTML,visualAudit});
     } catch (error) {
       return json(response,422,{error:`图文审计或截图失败：${String(error.stderr||error.message).trim().slice(0,1000)}`});
-    } finally { fs.rmSync(tempHtmlPath,{force:true}); }
+    } finally { fs.rmSync(tempHtmlPath,{force:true}); fs.rmSync(pendingOutputDir,{recursive:true,force:true}); }
   }
   const socialCardFileMatch=pathname.match(/^\/api\/candidates\/(\d+)\/social-cards\/files\/(.+)$/);
   if(socialCardFileMatch&&request.method==='GET'){
     const candidate=store.getCandidate(Number(socialCardFileMatch[1]));if(!candidate)return json(response,404,{error:'候选不存在'});const batch=store.getBatch(candidate.batch_id);const workspace=socialCardFiles(batch,candidate);const relative=decodeURIComponent(socialCardFileMatch[2]);const file=path.resolve(workspace.dir,relative);
+    const normalized=path.relative(workspace.dir,file).replace(/\\/g,'/').toLowerCase();
+    if ((normalized==='ai-beautified.html' || normalized.startsWith('ai-beautified-output/'))
+      && readVisualGate(workspace.dir,context)?.status==='blocked') return json(response,409,{error:'AI 视觉产物未通过交付检查'});
     if(!isInsideRoots(file,[workspace.dir])||!fs.existsSync(file)||!fs.statSync(file).isFile())return json(response,404,{error:'图文产物不存在'});const headers={'content-type':mime[path.extname(file)]||'application/octet-stream','cache-control':'no-store'};if(searchParams.get('download')==='1')headers['content-disposition']=`attachment; filename="${path.basename(file).replace(/"/g,'')}"`;response.writeHead(200,headers);return pipeFile(response,file);
   }
   const socialCardDownloadMatch=pathname.match(/^\/api\/candidates\/(\d+)\/social-cards\/download$/);
   if(socialCardDownloadMatch&&request.method==='GET'){
-    const candidate=store.getCandidate(Number(socialCardDownloadMatch[1]));if(!candidate)return json(response,404,{error:'候选不存在'});const batch=store.getBatch(candidate.batch_id);const workspace=socialCardFiles(batch,candidate);if(!workspace.files.length)return json(response,404,{error:'暂无可下载图文产物'});const zip=createZip(workspace.files);response.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="${candidate.candidate_id.toLowerCase()}-social-cards.zip"`,'content-length':zip.length});return response.end(zip);
+    const candidate=store.getCandidate(Number(socialCardDownloadMatch[1]));if(!candidate)return json(response,404,{error:'候选不存在'});const batch=store.getBatch(candidate.batch_id);const workspace=socialCardFiles(batch,candidate);if(!workspace.files.length)return json(response,404,{error:'暂无可下载图文产物'});const blocked=readVisualGate(workspace.dir,context)?.status==='blocked';
+    const zip=createZip(blocked ? workspace.files.filter(file=>!file.name.startsWith('ai-beautified-output/') && file.name!=='ai-beautified.html') : workspace.files);response.writeHead(200,{'content-type':'application/zip','content-disposition':`attachment; filename="${candidate.candidate_id.toLowerCase()}-social-cards.zip"`,'content-length':zip.length});return response.end(zip);
   }
   if (socialBeautifyMatch && request.method === 'POST') {
     const candidate=store.getCandidate(Number(socialBeautifyMatch[1]));
@@ -248,7 +262,19 @@ export async function handleSocialCardRoutes(context) {
     const cardPlan=JSON.parse(editorial.card_plan_json||'[]');const channelMode=socialChannelMode(candidate);
     const structureState=resolveSocialCardStructureState({editorial,channelMode,contentType});
     const paradigmSelection=resolveSocialCardParadigmSelection(editorial,cardPlan);
-    return json(response,200,{candidate,editorial,facts,score,contentType,channelMode,eventAnalysis,gate,structureState,layoutReport,reflowState,contentPlanAdjustments,factIndex,visualParadigmSelection:paradigmSelection,visualParadigms:rankSocialCardVisualParadigms(cardPlan,{selectedId:paradigmSelection.id}),layoutDecisions:describeCardLayouts(cardPlan,{layoutStyle:editorial.layout_style,compositionMode:editorial.composition_mode,channelMode})});
+    let material='';
+    try {
+      const file=path.join(workspace.dir,'repository-fact-sheet.json');
+      if (fs.existsSync(file)) {
+        const fact=JSON.parse(fs.readFileSync(file,'utf8'));
+        material=repositoryReadmesMarkdown(fact);
+      } else {
+        const file=path.join(workspace.dir,'fact-sheet.md');
+        if (fs.existsSync(file)) material=fs.readFileSync(file,'utf8');
+      }
+    } catch { /* Missing facts leave the plan without asset candidates. */ }
+    const visualPlanning={readingPlan:editorialPlan(cardPlan,material),visualBrief};
+    return json(response,200,{visualPlanning,candidate,editorial,facts,score,contentType,channelMode,eventAnalysis,gate,structureState,layoutReport,reflowState,contentPlanAdjustments,factIndex,visualParadigmSelection:paradigmSelection,visualParadigms:rankSocialCardVisualParadigms(cardPlan,{selectedId:paradigmSelection.id}),layoutDecisions:describeCardLayouts(cardPlan,{layoutStyle:editorial.layout_style,compositionMode:editorial.composition_mode,channelMode})});
   }
   if(cardPageLayoutMatch&&request.method==='PUT'){
     const candidate=store.getCandidate(Number(cardPageLayoutMatch[1]));if(!candidate)return json(response,404,{error:'候选不存在'});
@@ -525,10 +551,11 @@ export async function handleSocialCardRoutes(context) {
     if(!candidate)return json(response,404,{error:'候选不存在'});
     if(eventBackedContentType(socialContentType(candidate)))return json(response,409,{error:'事件图文使用事件事实基座，不执行仓库核验'});
     if(socialContentType(candidate)==='custom')return json(response,409,{error:'自定义图文使用自定义事实基座，不执行仓库核验'});
-    const sourceUrl=candidateRepositoryUrl(candidate); if(!sourceUrl)return json(response,409,{error:'该候选没有可核验的 GitHub 仓库地址'});
+    const sourceUrls=candidateRepositoryUrls(candidate); if(!sourceUrls.length)return json(response,409,{error:'该候选没有可核验的 GitHub 仓库地址'});
     try {
       const toolPolicy=await resolveSkillToolPolicy({workspaceRoot:root,skillId:'xiaohongshu-article-generator'});
-      const fact=await inspectRepository(sourceUrl,{requestGitHubJson,workspaceRoot:root,cacheDir:path.join(root,'data','github-cache'),toolContext:{store,batchId:candidate.batch_id,candidateId:candidate.id,skillId:'xiaohongshu-article-generator',allowedCapabilities:toolPolicy.allowedCapabilities}}); const saved=store.saveRepositoryFactSheet(candidate.id,{repository:fact.repository,sourceUrl:fact.sourceUrl,status:'ok',data:fact,checkedAt:fact.stars.checkedAt});
+      const fact=await inspectCandidateRepositories({candidate,inspectRepository,options:{requestGitHubJson,workspaceRoot:root,cacheDir:path.join(root,'data','github-cache'),toolContext:{store,batchId:candidate.batch_id,candidateId:candidate.id,skillId:'xiaohongshu-article-generator',allowedCapabilities:toolPolicy.allowedCapabilities}}});
+      const saved=store.saveRepositoryFactSheet(candidate.id,{repository:fact.repository,sourceUrl:fact.sourceUrl||sourceUrls[0],status:'ok',data:fact,checkedAt:fact.checkedAt||fact.stars?.checkedAt||new Date().toISOString()});
       const score=store.getSocialScore(candidate.id);
       const batch=store.getBatch(candidate.batch_id); const dir=socialCardWorkdir(batch,candidate); const jsonPath=path.join(dir,'repository-fact-sheet.json'); const mdPath=path.join(dir,'fact-sheet.md');
       const jsonFile=writeUtf8(jsonPath,JSON.stringify(fact,null,2)); const mdFile=writeUtf8(mdPath,repositoryFactMarkdown(fact));
@@ -536,7 +563,7 @@ export async function handleSocialCardRoutes(context) {
       store.upsertArtifact({batchId:batch.id,kind:'图文事实清单',name:path.basename(mdPath),path:mdPath,...mdFile});
       const editorial=store.getCardEditorial(candidate.id); return json(response,200,{facts:saved,score,gate:evaluateCardGate(candidate,saved,editorial)});
     } catch(error) {
-      store.saveRepositoryFactSheet(candidate.id,{sourceUrl,status:'failed',data:{},error:error.message,checkedAt:new Date().toISOString()});
+      store.saveRepositoryFactSheet(candidate.id,{sourceUrl:sourceUrls[0]||'',status:'failed',data:{},error:error.message,checkedAt:new Date().toISOString()});
       return json(response,502,{error:`仓库核验失败：${error.message}`});
     }
   }

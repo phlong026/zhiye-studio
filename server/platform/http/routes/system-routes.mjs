@@ -1,3 +1,4 @@
+import { usageReport } from '../../jobs/usage-report.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,7 +21,6 @@ import { createModelConnection, createModelProvider, deleteModelConnection, sync
 import { SkillRegistry } from '../../skills/registry.mjs';
 import { BUILTIN_PLUGINS, getToolRegistry, reloadToolRegistry } from '../../tools/index.mjs';
 import { writeToolPluginSetting, writeToolPluginSettings } from '../../tools/settings.mjs';
-import { readActiveSkillConfig } from '../../skills/configuration.mjs';
 import { readAgentConsumers } from '../../tools/dependency-baseline.mjs';
 import { assertAuthorizationChange, describeSkillAuthorization, previewSkillAuthorizationChange, saveSkillAuthorization } from '../../skills/capability-authorization.mjs';
 import { loadSkillBundle } from '../../llm/skill-runtime.mjs';
@@ -66,19 +66,12 @@ import { getAccountContext, isAccountContextConfigured, saveAccountContext } fro
 import { runAccountContextAgentTurn } from '../../application/account-context-agent.mjs';
 import { runWithThinkingSink } from '../../llm/gateway.mjs';
 
-function skillsUsingCapabilities(root, capabilities) {
-  const expected=new Set(capabilities);
-  return new SkillRegistry({workspaceRoot:root}).list().flatMap((skill)=>{
-    const active=readActiveSkillConfig(root,skill.id);
-    const declared=[...(skill.requiredCapabilities||[]),...(skill.optionalCapabilities||[])];
-    return (active?.allowedTools||declared).some((capability)=>expected.has(capability))
-      ? [{id:skill.id,name:skill.name}]
-      : [];
-  });
-}
-
 function requirePluginAdmin(request){
-  if(!request.localSecurity?.consume(request,'plugin-admin'))throw new Error('缺少有效的本地管理员操作确认');
+  if(!request.localSecurity?.consume(request,'plugin-admin')){
+    const error=new Error('缺少有效的本地管理员操作确认');
+    error.code='ADMIN_CONFIRMATION_REQUIRED';
+    throw error;
+  }
 }
 
 function validIngestToken(request, config) {
@@ -120,6 +113,56 @@ export async function handleSystemRoutes(context) {
   const collectorRuntime=()=>createCollectorRuntime({root,config,configurationResolver:(manifest)=>extensionConfiguration.resolve({extensionType:'collector',extensionId:manifest.id,manifest})});
   const configurationCatalog=()=>buildConfigurationCatalog({root,config});
   const resourceFallback=()=>({});
+  if (pathname.startsWith('/api/radar/')) {
+    const {radar}=context;
+    try {
+      if(request.method==='GET' && pathname==='/api/radar/items'){
+        const page=Number(searchParams.get('page'));
+        if(!Number.isSafeInteger(page)||page<0||page>1000000) throw new Error('无效页码');
+        const mode=searchParams.get('mode')||'latest';
+        if(!['hot','rising','events','recommend','following','latest','all','basket'].includes(mode))throw new Error('无效雷达视图');
+        json(response,200,radar.list(mode,page,{
+          category:String(searchParams.get('category')||'').slice(0,80),
+          dimension:['who','what','where'].includes(String(searchParams.get('dimension')||''))?String(searchParams.get('dimension')):'',
+          value:String(searchParams.get('value')||'').slice(0,120),
+          groupBy:['who','what','where'].includes(String(searchParams.get('groupBy')||''))?String(searchParams.get('groupBy')):'who',
+          grouped:searchParams.get('grouped')==='1',
+        }));
+      } else if(request.method==='GET' && pathname==='/api/radar/sources'){
+        json(response,200,{sources:radar.status()});
+      } else if(request.method==='GET' && pathname==='/api/radar/queue'){
+        json(response,200,radar.queueStatus());
+      } else if(request.method==='POST' && pathname==='/api/radar/ingest'){
+        const auth=validIngestToken(request,config);
+        if(!auth.ok){json(response,auth.status,{error:auth.error});return true;}
+        const data=normalizeExternalIngest(await body(request));
+        const result=radar.save(data.sourceKey,data.sourceName,data.items,{role:data.role});
+        radar.snapshotHeat();
+        json(response,202,{...result,duplicates:result.duplicates+data.duplicates,queue:radar.queueStatus()});
+      } else if(request.method==='POST' && pathname==='/api/radar/analyze'){
+        json(response,202,radar.enqueueInference('analyze','manual'));
+      } else if(request.method==='POST' && pathname==='/api/radar/enrich'){
+        const input=await body(request);
+        json(response,200,await radar.enrich(input.eventId,models));
+      } else if(request.method==='POST' && pathname==='/api/radar/evaluate'){
+        json(response,202,radar.enqueueInference('evaluate','manual'));
+      } else if(request.method==='POST' && ['/api/radar/pick','/api/radar/event-pick','/api/radar/configure','/api/radar/refresh','/api/radar/item-role','/api/radar/topics','/api/radar/topic-select','/api/radar/feedback','/api/radar/creative-note','/api/radar/follow','/api/radar/follow-seen'].includes(pathname)){
+        const input=await body(request);
+        if(pathname==='/api/radar/pick') json(response,200,radar.pick(input.id,input.picked));
+        else if(pathname==='/api/radar/event-pick') json(response,200,await radar.pickEventWithTopics(input.eventId,input.picked,models));
+        else if(pathname==='/api/radar/configure') json(response,200,radar.configure(input.key,input));
+        else if(pathname==='/api/radar/refresh') json(response,200,await radar.refresh(input.key));
+        else if(pathname==='/api/radar/item-role') json(response,200,radar.setItemRole(input.id,input.role));
+        else if(pathname==='/api/radar/topics') json(response,200,await radar.topics(input.eventId,models));
+        else if(pathname==='/api/radar/topic-select') json(response,200,radar.selectTopic(Number(input.id),input.selected!==false));
+        else if(pathname==='/api/radar/creative-note') json(response,200,radar.saveCreativeNote(input.eventId,input.content));
+        else if(pathname==='/api/radar/feedback') json(response,200,radar.feedback(input.eventId,input.verdict,input.reason));
+        else if(pathname==='/api/radar/follow') json(response,200,radar.follow(input.eventId,input.follow!==false));
+        else json(response,200,radar.markSeen(input.eventId));
+      } else json(response,404,{error:'未知雷达接口'});
+    } catch(error){json(response,400,{error:error.message});}
+    return true;
+  }
   if (request.method === 'POST' && pathname === '/api/ingest/items') {
     const auth = validIngestToken(request, config);
     if (!auth.ok) { json(response, auth.status, { code: 'INGEST_AUTH_FAILED', error: auth.error }); return true; }
@@ -187,8 +230,9 @@ export async function handleSystemRoutes(context) {
   }
   if (request.method === 'PUT' && pathname === '/api/system/account-context') {
     try {
-      const context = saveAccountContext(await body(request), { workspaceRoot: root });
-      json(response, 200, { configured: true, context, file: 'account-context.json' });
+      const savedContext = saveAccountContext(await body(request), { workspaceRoot: root });
+      context.radar?.enqueueInference?.('evaluate', 'account-context');
+      json(response, 200, { configured: true, context: savedContext, file: 'account-context.json' });
     } catch (error) {
       json(response, 400, { error: error.message });
     }
@@ -1092,6 +1136,13 @@ export async function handleSystemRoutes(context) {
       candidateId:searchParams.get('candidateId') ? Number(searchParams.get('candidateId')) : null,
       limit:boundedLimit(searchParams,50,500),
     }) });
+    return true;
+  }
+  if (request.method === 'GET' && pathname === '/api/system/usage') {
+    const feedback = store.getLatestContentFeedbackSnapshot();
+    const topic = feedback?.recommendations?.find(item => item.type === 'topic');
+    json(response, 200, { ...usageReport(store.usageRows()),
+      topic: topic ? { text: topic.text, basis: topic.basis, confidence: topic.confidence, end: feedback.metric_window_end } : null });
     return true;
   }
   if (request.method === 'GET' && pathname === '/api/system/log-governance') {

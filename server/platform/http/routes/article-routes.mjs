@@ -1,4 +1,8 @@
-import { evaluateEditorialReadiness, normalizeRejectedAngles } from '../../../features/articles/index.mjs';
+import fs from 'node:fs';
+import nodePath from 'node:path';
+import crypto from 'node:crypto';
+import { buildBreakingEditorialContext, ensureBreakingEditorialFacts, evaluateEditorialReadiness, normalizeRejectedAngles } from '../../../features/articles/index.mjs';
+import { evaluateDocumentTitleGate, titleLintArtifactName } from '../../../features/articles/application/article-title-gate.mjs';
 import { createRequestHarnessGateway, resolveSkillToolPolicy } from '../../skills/pipeline-runtime.mjs';
 import { listArticleStageSkillSlots, resolveArticleStageSkills } from '../../skills/entry-routing.mjs';
 import { executeCapabilityWithPreference } from '../../tools/capability-slots.mjs';
@@ -11,6 +15,7 @@ import { readDiscussionResearchContext } from '../../../features/research/index.
 import { buildMaterialBrief } from '../../../shared/domain/material-brief.mjs';
 import { buildArticleReviewIssueReport, reviewArtifactFileNames } from '../../../features/articles/application/article-review-issues.mjs';
 import { readReaderReactions, writeReaderReactions, xPostId } from '../../../features/articles/application/reader-reactions-cache.mjs';
+import { readerDiscussionSource, fetchPublicReaderReactions } from '../../../features/articles/application/public-reader-reactions.mjs';
 import { ExtensionConfigurationService } from '../../extensions/configuration-service.mjs';
 import { createCollectorRuntime } from '../../collectors/runtime-registry.mjs';
 
@@ -19,6 +24,20 @@ import { createCollectorRuntime } from '../../collectors/runtime-registry.mjs';
 export async function handleArticleRoutes(context) {
   // agent-callsite: editorial — Phase 0 baseline; current production flow remains bespoke.
   const { request, response, pathname, store, json, body, candidateEventGroups, fetchCandidateSource, config, root, writeUtf8, path, batchWorkdir, lockedBrief, draftArticle, models, aiJobs, localSecurity } = context;
+  function reviewArtifactsForDocument(document) {
+    if (typeof store.listArtifacts !== 'function') return [];
+    const artifactNames = new Set(reviewArtifactFileNames());
+    const documentDir = document.file_path ? nodePath.resolve(nodePath.dirname(document.file_path)) : '';
+    return store.listArtifacts({ batchId: document.batch_id }).filter((artifact) => {
+      const sameCandidate = document.candidate_row_id == null
+        ? artifact.candidate_row_id == null
+        : Number(artifact.candidate_row_id) === Number(document.candidate_row_id);
+      // 兼容旧成稿链：历史产物没有 candidate_row_id，但同批次不同候选各自位于独立目录。
+      const sameLegacyDirectory = !sameCandidate && !artifact.candidate_row_id && documentDir && artifact.file_path
+        && nodePath.resolve(nodePath.dirname(artifact.file_path)) === documentDir;
+      return (sameCandidate || sameLegacyDirectory) && artifactNames.has(String(artifact.name || ''));
+    });
+  }
   async function fetchSourceForCandidate(candidate, input = {}) {
     const skillId = 'wechat-mp-topic-to-article';
     const policy = await resolveSkillToolPolicy({ workspaceRoot: root, skillId });
@@ -38,19 +57,23 @@ export async function handleArticleRoutes(context) {
     });
   }
   async function fetchReaderReactionsForCandidate(candidate, hotspots, { force = false } = {}) {
-    const targets = [...new Map((hotspots || []).filter((hotspot) => hotspot?.id && xPostId(hotspot.url))
-      .map((hotspot) => [Number(hotspot.id), hotspot])).values()].slice(0, 5);
+    const targets = [...new Map((hotspots || []).filter((hotspot) => hotspot?.id && /^https?:\/\//i.test(hotspot.url || ''))
+      .map((hotspot) => [Number(hotspot.id), hotspot])).values()]
+      .sort((a, b) => {
+        const priority = h => ['ok', 'empty'].includes(readReaderReactions(root, h.id)?.status) ? 1 : 0;
+        return priority(a) - priority(b);
+      }).slice(0, 5);
     if (!targets.length) return [];
-    const extensionConfiguration = new ExtensionConfigurationService({ root, repository: store.repositories.extensionSettings });
-    const collectorRegistry = await createCollectorRuntime({
-      root,
-      config,
-      configurationResolver: (manifest) => extensionConfiguration.resolve({
-        extensionType: 'collector', extensionId: manifest.id, manifest,
-      }),
-    });
-    const xCollector = collectorRegistry.get('x-search-collector');
-    if (!xCollector) throw new Error('X 搜索 / TwitterAPI 采集器未启用');
+    let xCollector;
+    const getXCollector = async () => {
+      if (xCollector) return xCollector;
+      const extensionConfiguration = new ExtensionConfigurationService({ root, repository: store.repositories.extensionSettings });
+      const registry = await createCollectorRuntime({ root, config, configurationResolver: (manifest) =>
+        extensionConfiguration.resolve({ extensionType: 'collector', extensionId: manifest.id, manifest }) });
+      xCollector = registry.get('x-search-collector');
+      if (!xCollector) throw new Error('X 搜索 / TwitterAPI 采集器未启用');
+      return xCollector;
+    };
     const results = [];
     const persist = (hotspotId, value) => {
       try { writeReaderReactions(root, hotspotId, value); return true; }
@@ -58,13 +81,24 @@ export async function handleArticleRoutes(context) {
     };
     for (const hotspot of targets) {
       const postId = xPostId(hotspot.url);
+      const source = readerDiscussionSource(hotspot.url) || { provider: 'Hacker News search', url: hotspot.url };
       const cached = readReaderReactions(root, hotspot.id);
-      if (!force && cached && cached.status !== 'not_fetched') {
+      if (!force && cached && ['ok', 'empty'].includes(cached.status)) {
         results.push({ hotspotId: hotspot.id, status: cached.status, count: cached.comments?.length || 0, cached: true });
         continue;
       }
       const fetchedAt = new Date().toISOString();
       try {
+        if (source.provider !== 'TwitterAPI') {
+          const result = await fetchPublicReaderReactions(source);
+          const status = result.comments.length ? 'ok' : 'empty';
+          const saved = persist(hotspot.id, { hotspotId: Number(hotspot.id), postId, sourceUrl: hotspot.url,
+            status, fetchedAt, provider: result.provider, comments: result.comments });
+          results.push({ hotspotId: hotspot.id, status: saved ? status : 'failed', count: saved ? result.comments.length : 0,
+            ...(!saved ? { error: '评论已抓取，但本地缓存写入失败' } : {}) });
+          continue;
+        }
+        const xCollector = await getXCollector();
         const result = await xCollector.adapter.collect({
           mode: 'replies', tweetId: postId, limit: 12, sortBy: 'Likes',
         });
@@ -135,18 +169,8 @@ export async function handleArticleRoutes(context) {
   if (reviewIssuesMatch && request.method === 'GET') {
     const document = store.getDocumentById(Number(reviewIssuesMatch[1]));
     if (!document) return json(response, 404, { error: '文稿不存在' });
-    const artifactNames = new Set(reviewArtifactFileNames());
-    const documentDir = document.file_path ? path.resolve(path.dirname(document.file_path)) : '';
-    const artifacts = store.listArtifacts({ batchId: document.batch_id }).filter((artifact) => {
-      const sameCandidate = document.candidate_row_id == null
-        ? artifact.candidate_row_id == null
-        : Number(artifact.candidate_row_id) === Number(document.candidate_row_id);
-      // 兼容旧成稿链：历史产物没有 candidate_row_id，但同批次不同候选各自位于独立目录。
-      const sameLegacyDirectory = !sameCandidate && !artifact.candidate_row_id && documentDir && artifact.file_path
-        && path.resolve(path.dirname(artifact.file_path)) === documentDir;
-      return (sameCandidate || sameLegacyDirectory) && artifactNames.has(String(artifact.name || ''));
-    });
-    return json(response, 200, buildArticleReviewIssueReport({ document, artifacts }));
+    const report = buildArticleReviewIssueReport({ document, artifacts: reviewArtifactsForDocument(document) });
+    return json(response, 200, { ...report, contentHash: crypto.createHash('sha256').update(String(document.content || ''), 'utf8').digest('hex') });
   }
 
   const reviewRunMatch = pathname.match(/^\/api\/documents\/(\d+)\/review$/);
@@ -167,6 +191,51 @@ export async function handleArticleRoutes(context) {
   if (reviewConfirmMatch && request.method === 'POST') {
     const document = store.getDocumentById(Number(reviewConfirmMatch[1]));
     if (!document) return json(response, 404, { error: '文稿不存在' });
+    const input = typeof body === 'function' ? await body(request) : {};
+    const currentContentHash = crypto.createHash('sha256').update(String(document.content || ''), 'utf8').digest('hex');
+    if (Object.hasOwn(input, 'expectedContentHash') && input.expectedContentHash !== currentContentHash) {
+      return json(response, 409, { code: 'DOCUMENT_CHANGED', error: '文稿已变更，请重新读取并确认当前版本' });
+    }
+    const titleGate = evaluateDocumentTitleGate({ store, document, workspaceRoot: root });
+    const lintFileName = titleLintArtifactName(document.kind);
+    let lintFilePath = '';
+    if (document.file_path) {
+      lintFilePath = nodePath.join(nodePath.dirname(document.file_path), lintFileName);
+      try {
+        fs.mkdirSync(nodePath.dirname(lintFilePath), { recursive: true });
+        fs.writeFileSync(lintFilePath, `${JSON.stringify(titleGate.titleLint, null, 2)}\n`, 'utf8');
+        if (typeof store.upsertArtifact === 'function') {
+          const stat = fs.statSync(lintFilePath);
+          store.upsertArtifact({ batchId: document.batch_id, candidateId: document.candidate_row_id ?? null, kind: '标题策略校验', name: lintFileName,
+            path: lintFilePath, size: stat.size, modifiedAt: stat.mtime.toISOString(), rootRunId: null, workflowRunId: null, stageId: 'article-review' });
+        }
+      } catch (error) {
+        return json(response, 500, { code: 'TITLE_LINT_WRITE_FAILED', error: `无法保存标题校验结果：${error.message}` });
+      }
+    }
+    if (titleGate.issue) {
+      return json(response, 409, { code: 'TITLE_GATE_FAILED', error: titleGate.issue.message,
+        failure: { reasonCode: 'TITLE_GATE_FAILED', stage: 'title-lock', retryable: false, nextAction: 'edit_title', artifactPath: lintFilePath, documentId: document.id, attempts: {}, issues: [titleGate.issue] },
+        issues: [titleGate.issue] });
+    }
+    const report = buildArticleReviewIssueReport({ document, artifacts: reviewArtifactsForDocument(document) });
+    const provided = Array.isArray(input.acknowledgedIssueFingerprints) ? input.acknowledgedIssueFingerprints.map(String) : null;
+    if (report.issues.length && !provided) {
+      return json(response, 409, { code: 'REVIEW_ACKNOWLEDGEMENT_REQUIRED', error: '人工确认前需明确确认当前待处理建议',
+        requiredIssueFingerprints: report.issues.map((item) => item.fingerprint), issues: report.issues });
+    }
+    if (provided) {
+      const missing = report.issues.filter((item) => !provided.includes(item.fingerprint));
+      if (missing.length) return json(response, 409, { code: 'REVIEW_ACKNOWLEDGEMENT_REQUIRED', error: '确认列表未覆盖全部当前待处理建议',
+        missingIssueFingerprints: missing.map((item) => item.fingerprint), issues: report.issues });
+    }
+    const confirmedAt = new Date().toISOString();
+    const contentHash = crypto.createHash('sha256').update(String(document.content || ''), 'utf8').digest('hex');
+    const acknowledgement = {
+      confirmedAt, contentHash, note: String(input.note || '').trim().slice(0, 500), source: 'manual-confirm',
+      titleGate: { pass: true, policyContentHash: titleGate.titleLint.policy?.contentHash || '' },
+      issues: report.issues.map((item) => ({ fingerprint: item.fingerprint, type: item.type, stage: item.stage, message: item.message })),
+    };
     // 确认绑定当前已保存正文；正文再次保存时，编辑器会把审核状态重置为 unverified。
     const confirmed = store.saveDocument({
       batchId: document.batch_id,
@@ -177,6 +246,7 @@ export async function handleArticleRoutes(context) {
       filePath: document.file_path,
       status: document.kind === 'final' || document.kind === 'daily-final' ? 'finalized' : document.status,
       reviewState: 'confirmed',
+      reviewAcknowledgement: acknowledgement,
     });
     return json(response, 200, confirmed);
   }
@@ -269,11 +339,13 @@ export async function handleArticleRoutes(context) {
   const lockMatch = pathname.match(/^\/api\/candidates\/(\d+)\/lock$/);
   if (lockMatch && request.method === 'POST') {
     await body(request);
-    const candidate = store.getCandidate(Number(lockMatch[1]));
+    const candidateId = Number(lockMatch[1]);
+    const candidate = ensureBreakingEditorialFacts({ store, candidateId }) || store.getCandidate(candidateId);
     if (!candidate) return json(response, 404, { error: '候选不存在' });
     const editorial = candidate.editorial;
-    const events = candidateEventGroups(candidate);
-    const researchContext = readDiscussionResearchContext({ workspaceRoot: root, batchId: candidate.batch_id, candidate, events });
+    const breakingContext = buildBreakingEditorialContext({ store, candidate });
+    const events = breakingContext?.events || candidateEventGroups(candidate);
+    const researchContext = breakingContext?.researchContext || readDiscussionResearchContext({ workspaceRoot: root, batchId: candidate.batch_id, candidate, events });
     const readiness = evaluateEditorialReadiness({ candidate: { ...candidate, research_context: researchContext }, editorial });
     if (!readiness.ready) return json(response, 409, { error: `编辑底稿未就绪，仍缺：${readiness.missing.join('、')}` });
     // 锁题只依赖当前已保存且通过表单门禁的编辑决策。

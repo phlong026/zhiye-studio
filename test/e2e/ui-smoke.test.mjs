@@ -86,6 +86,7 @@ test("浏览器 UI Smoke：首屏可进入素材入箱并快速保存素材", as
   const browser = await puppeteer.launch({ headless: "new", args: ["--no-sandbox"] });
   t.after(() => browser.close());
   const page = await browser.newPage();
+  await page.setViewport({ width: 1280, height: 900 });
   page.setDefaultTimeout(5000);
   page.setDefaultNavigationTimeout(30000);
   const pageErrors = [];
@@ -93,10 +94,11 @@ test("浏览器 UI Smoke：首屏可进入素材入箱并快速保存素材", as
 
   // 工作台启动后会按固定间隔轮询任务状态，因此不能用 networkidle0 作为首屏完成条件。
   await page.goto(`${url}/#dashboard`, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => document.getElementById("page-title")?.textContent === "工作台总览");
+  await page.waitForFunction(() => document.getElementById("page-title")?.textContent === "创作中心");
 
-  await page.click('summary[title="文章生产"]');
-  await page.click('[data-view="material-inbox"]');
+  await page.click('.module-nav-item[data-module-target="radar"]');
+  await page.waitForFunction(() => document.querySelector("#view-radar.view.active") !== null);
+  await page.click('#module-tabs [data-go="material-inbox"]');
   try {
     await page.waitForSelector("#material-list .empty-state");
   } catch (error) {
@@ -111,8 +113,9 @@ test("浏览器 UI Smoke：首屏可进入素材入箱并快速保存素材", as
     error.message += `; browser state: ${JSON.stringify(state)}; page errors: ${pageErrors.map((item) => item.message).join(" | ")}`;
     throw error;
   }
-  assert.equal(await page.$eval("#page-title", (node) => node.textContent), "素材入箱");
-  assert.equal(await page.$eval('[data-view="material-inbox"]', (node) => node.classList.contains("active")), true);
+  assert.equal(await page.$eval("#page-title", (node) => node.textContent), "素材中心");
+  assert.equal(await page.$eval('.module-nav-item[data-module-target="radar"]', (node) => node.classList.contains("active")), true);
+  assert.equal(await page.$eval('#module-tabs [data-go="material-inbox"]', (node) => node.getAttribute("aria-selected")), "true");
   await page.waitForFunction(() => document.getElementById("view-material-inbox")?.classList.contains("active"));
 
   await page.click('summary[aria-label="更多操作"]');
@@ -133,6 +136,33 @@ test("浏览器 UI Smoke：首屏可进入素材入箱并快速保存素材", as
     throw error;
   }
   await page.waitForSelector("#material-list .material-card");
+  await page.type("#material-search", "UI Smoke");
+  assert.equal(await page.$$eval("#material-list .material-card", (cards) => cards.length), 1);
+  assert.equal(await page.$eval(".creator-columns", (details) => details.open), false);
+  await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+  await page.waitForSelector("#mobile-rail-toggle", { visible: true });
+  await page.click("#mobile-rail-toggle");
+  await page.waitForFunction(() => document.body.classList.contains("mobile-rail-open"));
+  await page.waitForFunction(() => {
+    const rail = document.querySelector(".rail");
+    const radar = rail?.querySelector('.module-nav-item[data-module-target="radar"]');
+    if (!rail || !radar) return false;
+    const railRect = rail.getBoundingClientRect();
+    const radarRect = radar.getBoundingClientRect();
+    return railRect.left >= -0.5
+      && radarRect.width > 0
+      && document.elementFromPoint(radarRect.left + 12, radarRect.top + radarRect.height / 2)?.closest(".module-nav-item") === radar;
+  });
+  await page.click('.module-nav-item[data-module-target="records"]');
+  await page.waitForFunction(() => !document.body.classList.contains("mobile-rail-open"));
+  await page.waitForFunction(() => ["#record-workspace", "#record-empty"].some(selector => { const node = document.querySelector(selector); return node && !node.hidden; }));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  assert.equal(await page.$eval('.module-nav-item[data-module-target="settings"]', (node) => node.classList.contains("active")), false);
+  await page.evaluate(() => window.go("sources"));
+  assert.equal(await page.$eval('.module-nav-item[data-module-target="settings"]', (node) => node.getAttribute("aria-current")), "page");
+  assert.equal(await page.$eval('#module-tabs [data-go="sources"]', (node) => node.getAttribute("aria-selected")), "true");
+  await page.evaluate(() => window.go("dashboard"));
+  assert.equal(await page.$eval('.module-nav-item[data-module-target="settings"]', (node) => node.classList.contains("active")), false);
 
   assert.deepEqual(capturedMaterials, [{
     sourceType: "conversation",

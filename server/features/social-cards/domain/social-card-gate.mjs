@@ -1,10 +1,16 @@
+import { candidateRepositoryUrls, repositoryFactsList } from './repository-facts.mjs';
+
 export function evaluateCardGate(candidate, factSheet, editorial) {
-  const fact=factSheet?.data||factSheet||{}; const checks=[
-    {key:'repository',label:'仓库地址已确认',ok:Boolean(fact.sourceUrl)},
-    {key:'capabilities',label:'核心能力有来源支持',ok:(fact.coreCapabilities||[]).length>0},
-    {key:'installation',label:'安装入口已核验或限制已说明',ok:(fact.installation||[]).length>0||Boolean(editorial?.must_disclose?.trim())},
-    {key:'license',label:'LICENSE 已确认或明确标记未知',ok:Boolean(fact.license?.type)},
-    {key:'maturity',label:'项目成熟度已确认',ok:Boolean(fact.maturity)},
+  const fact=factSheet?.data||factSheet||{};
+  const repositories=repositoryFactsList(fact);
+  const expectedUrls=candidateRepositoryUrls(candidate);
+  const inspectedUrls=new Set(repositories.map((item)=>String(item.sourceUrl||'').trim()).filter(Boolean));
+  const checks=[
+    {key:'repository',label:'仓库地址已确认',ok:repositories.length>0&&repositories.every((item)=>Boolean(item.sourceUrl))&&(expectedUrls.length===0||expectedUrls.every((url)=>inspectedUrls.has(url)))},
+    {key:'capabilities',label:'核心能力有来源支持',ok:repositories.length>0&&repositories.every((item)=>Array.isArray(item.coreCapabilities)&&item.coreCapabilities.length>0)},
+    {key:'installation',label:'安装入口已核验或限制已说明',ok:(repositories.length>0&&repositories.every((item)=>Array.isArray(item.installation)&&item.installation.length>0))||Boolean(editorial?.must_disclose?.trim())},
+    {key:'license',label:'LICENSE 已确认或明确标记未知',ok:repositories.length>0&&repositories.every((item)=>Boolean(item.license?.type))},
+    {key:'maturity',label:'项目成熟度已确认',ok:repositories.length>0&&repositories.every((item)=>Boolean(item.maturity))},
     {key:'boundaries',label:'权限、网络和限制边界已说明',ok:Boolean(editorial?.must_disclose?.trim())},
     {key:'claims',label:'禁止表达已填写',ok:Boolean(editorial?.forbidden_claims?.trim())},
     {key:'pages',label:'可规划至少 4 页卡片',ok:Number(editorial?.recommended_pages||0)>=4},
@@ -61,7 +67,7 @@ export function evaluateClassifiedCardGate(candidate, contentClass, analysisReco
 }
 
 // 自定义图文首批开放的内容类型（待办 1+6 设计评审拍板：教程、清单、观点）
-export const CUSTOM_CONTENT_TYPES = Object.freeze({ tutorial:'教程', list:'清单', opinion:'观点' });
+export const CUSTOM_CONTENT_TYPES = Object.freeze({ tutorial:'教程', list:'清单', opinion:'观点', morning_brief:'每日早报' });
 export const CUSTOM_SOURCE_LEVELS = Object.freeze({ author_experience:'作者真实体验', user_material:'用户提供素材', model_suggestion:'模型建议' });
 
 export function evaluateCustomCardGate(candidate, factSheet, editorial) {
@@ -80,10 +86,12 @@ export function evaluateCustomCardGate(candidate, factSheet, editorial) {
     ]
     : contentType==='list'
       ? [{key:'items',label:'清单条目至少 3 条',ok:items.length>=3}]
-      : [{key:'thesis',label:'核心观点已明确',ok:Boolean(String(fact.thesis||'').trim())}];
+      : contentType==='morning_brief'
+        ? [{key:'items',label:'早报事件条目至少 2 条',ok:items.length>=2},{key:'thesis',label:'早报主线已明确',ok:Boolean(String(fact.thesis||'').trim())}]
+        : [{key:'thesis',label:'核心观点已明确',ok:Boolean(String(fact.thesis||'').trim())}];
   const checks=[
     {key:'facts',label:'自定义事实基座已生成',ok:fact.kind==='custom'&&Boolean(String(fact.topic||'').trim())},
-    {key:'content-type',label:'内容类型为教程/清单/观点',ok:Boolean(CUSTOM_CONTENT_TYPES[contentType])},
+    {key:'content-type',label:'内容类型为教程/清单/观点/每日早报',ok:Boolean(CUSTOM_CONTENT_TYPES[contentType])},
     ...typeSpecific,
     {key:'points',label:'核心要点至少 3 条',ok:points.length>=3},
     {key:'source-levels',label:'要点来源等级已完整标注',ok:points.length>0&&points.every((item)=>levels.has(item?.source_level))},

@@ -1,5 +1,6 @@
 import { selectSkillPromptReferences } from '../../../platform/llm/skill-runtime.mjs';
 import { resolvePrompt } from '../../../platform/llm/prompt-registry.mjs';
+import { repositoryFactsList, repositoryFactsPromptPayload } from '../domain/repository-facts.mjs';
 
 function copyReferences(contentType) {
   const primary = contentType === 'event'
@@ -34,6 +35,9 @@ export function buildSocialCardCopyInput({
     : contentType === 'custom'
       ? (factData?.materials || []).map((item) => item?.url).filter(Boolean)
       : [];
+  const repositoryUrls = contentType === 'repository'
+    ? repositoryFactsList(factData).map((item) => item?.sourceUrl).filter(Boolean)
+    : [];
   return {
     channel_mode: outputMode || channelMode,
     topic,
@@ -41,9 +45,10 @@ export function buildSocialCardCopyInput({
     storyboard_class: contentType === 'event' ? storyboardClass : undefined,
     custom_content_type: contentType === 'custom' ? factData?.content_type : undefined,
     source_url: contentType === 'event' ? sourceUrls : contentType === 'custom' ? sourceUrls : sourceUrl,
-    repository_facts: contentType === 'repository' ? factData : undefined,
+    repository_facts: contentType === 'repository' ? repositoryFactsPromptPayload(factData) : undefined,
     acquisition: contentType === 'repository' ? {
-      repository_url: String(factData?.sourceUrl || sourceUrl || '').trim(),
+      repository_url: String(repositoryUrls[0] || factData?.sourceUrl || sourceUrl || '').trim(),
+      ...(repositoryUrls.length > 1 ? { repository_urls: repositoryUrls, repository_count: repositoryUrls.length } : {}),
     } : undefined,
     event_analysis: contentType === 'event' ? (eventAnalysis || factData) : undefined,
     custom_facts: contentType === 'custom' ? factData : undefined,
@@ -67,7 +72,7 @@ export function buildSocialCardCopySystemPrompt(skillPrompt, { channelMode = 'we
   return `${buildSocialCardCopySkillPrompt(skillPrompt, { contentType, storyboardClass })}\n\n${runtimePrompt}`;
 }
 
-export function parseSocialCardCopyOutput(value = '', { channelMode = 'wechat' } = {}) {
+function parseSocialCardCopyOutput(value = '', { channelMode = 'wechat' } = {}) {
   const text = String(value || '').trim().replace(/^```(?:text)?\s*/i, '').replace(/\s*```$/i, '').trim();
   const firstBreak = text.search(/\r?\n/);
   const firstLine = (firstBreak < 0 ? text : text.slice(0, firstBreak)).trim();
@@ -92,7 +97,7 @@ function graphemeChineseWidth(grapheme) {
   return /^[\x00-\x7F]+$/.test(grapheme) ? grapheme.length * 0.5 : 1;
 }
 
-export function countSocialCardTitleChineseUnits(title = '') {
+function countSocialCardTitleChineseUnits(title = '') {
   return titleGraphemes(String(title || '').trim()).reduce((total, grapheme) => total + graphemeChineseWidth(grapheme), 0);
 }
 
@@ -108,7 +113,7 @@ function shortenSocialCardTitle(title = '', maxUnits = 20) {
   return kept.join('').replace(/[\s，。！？、：；,.!?;:]+$/u, '');
 }
 
-export function validateSocialCardPublishTitle(title = '') {
+function validateSocialCardPublishTitle(title = '') {
   const value=String(title||'').trim();
   const length=countSocialCardTitleChineseUnits(value);
   const formattedLength=Number(length.toFixed(1));

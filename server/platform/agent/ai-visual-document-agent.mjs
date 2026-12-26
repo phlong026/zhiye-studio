@@ -1,3 +1,4 @@
+import { nativeModelTurn } from './model-events.mjs';
 import { runSkill } from './harness.mjs';
 import { AgentContractError, normalizeAgentEnvelope, normalizeToolRequest, validateAgentEnvelope } from './tool-protocol.mjs';
 import { parseModelJsonWithRepair } from '../llm/model-json.mjs';
@@ -6,14 +7,22 @@ import { buildNativeToolDefinitions, capabilityForToolName, providerSupportsNati
 export const AI_VISUAL_PROJECT_READ = 'cap_filesystem_project_read';
 export const AI_VISUAL_DOCUMENT_WRITE = 'cap_filesystem_project_document_write';
 export const AI_VISUAL_DOCUMENT_AUDIT = 'cap_social_card_visual_audit';
-export const AI_VISUAL_DOCUMENT_CHUNK_MAX_CHARS = 8_000;
-export const AI_VISUAL_AGENT_OUTPUT_MAX_TOKENS = 5_000;
+const AI_VISUAL_DOCUMENT_CHUNK_MAX_CHARS = 8_000;
+const AI_VISUAL_AGENT_OUTPUT_MAX_TOKENS = 5_000;
 export const AI_VISUAL_PAGE_REPAIR_ISSUE_CODES = new Set([
-  'CONTENT_OVERFLOW', 'CONTENT_NOT_CENTERED', 'CONTENT_DENSITY_LOW',
+  'VISIBLE_FACT_MISSING', 'VISIBLE_CAVEAT_MISSING', 'BODY_TEXT_TOO_SMALL',
+  'TEXT_CONTRAST_LOW', 'CONTENT_OVERFLOW', 'CONTENT_NOT_CENTERED', 'CONTENT_DENSITY_LOW',
   'LIST_ITEMS_UNMEASURED', 'LIST_ITEMS_TOO_DENSE', 'PAGE_STYLE_DEGRADED',
   'DECORATION_PLAN_NOT_RENDERED', 'DECORATION_PLACEMENT_MISMATCH', 'DECORATION_TEXT_OVERLAP',
   'DESIGN_PAGE_MISSING', 'DESIGN_PAGE_MARKER_MISMATCH', 'SHARED_ANCHOR_MISSING',
 ]);
+
+export function scopedRepairPages(report) {
+  const issues = report?.issues || [];
+  return issues.length && issues.every(issue => AI_VISUAL_PAGE_REPAIR_ISSUE_CODES.has(issue.code)
+    && Number.isInteger(Number(issue.page)) && Number(issue.page)>0)
+    ? [...new Set(issues.map(issue=>Number(issue.page)))] : [];
+}
 
 function nativeRequestId(call, index = 0) {
   const value = String(call?.id || `call_${index + 1}`).replace(/[^A-Za-z0-9_-]/g, '_');
@@ -53,9 +62,9 @@ function readRequest(requestId, workspaceFiles, reason = '读取 AI 视觉生成
   };
 }
 
-function visualAuditInstruction(auditCapability, report) {
+export function visualAuditInstruction(auditCapability, report) {
   if (!auditCapability) return '';
-  const resultSemantics = `注意：${auditCapability} 返回工具 status=ok 只表示检查已执行；必须读取 valid、groupAuditPassed、checkedPages、exhaustedPages 和 issues。valid=false 是正常检查结果，不是工具调用失败。auditAttempt 每次递增。省略 page 的整组审计只查文档页数、页序和锚点，不做浏览器测量或逐页方案检查；组级结构问题不得按页 replace-page，应修正/重建整份文档。整组通过后按序逐页做浏览器测量/方案兑现审计；每页最多成功 replace-page 3 次，第三次修复后复审仍失败则封存该页的审计结果，禁止继续修该页，直接转下一页。所有页面通过或已封存审计失败后，直接 finish 并生成 PNG；封存页的问题保留在交付报告中，不阻断图文流程。`;
+  const resultSemantics = `注意：${auditCapability} 返回工具 status=ok 只表示检查已执行；必须读取 valid、groupAuditPassed、checkedPages、exhaustedPages 和 issues。valid=false 是正常检查结果，不是工具调用失败。auditAttempt 每次递增。省略 page 的整组审计只查文档页数、页序和锚点，不做浏览器测量或逐页方案检查；组级结构问题不得按页 replace-page，应修正/重建整份文档。整组通过后按序逐页做浏览器测量/方案兑现审计；若审计返回 autoRepair，程序已完成试修和复测，以返回的 revision 为准。每页最多成功 replace-page 3 次，第三次修复后复审仍失败则封存该页的审计结果，禁止继续修该页，直接转下一页。所有页面通过或已封存审计失败后，直接 finish 并生成 PNG；封存页的问题保留在交付报告中，S0（含缺失关键事实、文字被遮挡、严重对比度不足、内容溢出或审计失败）会阻止正式交付。先修 S0，再修 S1。S2/S3 仅提示，不单独重写。`;
   const nextAttempt = Number(report?.auditAttempt || 0) + 1;
   const pageArgument = (page) => Number.isInteger(Number(page)) && Number(page) > 0 ? `,"page":${Number(page)}` : '';
   const completedPages = new Set([...(report?.checkedPages || []).map(Number), ...(report?.exhaustedPages || []).map(Number)]);
@@ -76,6 +85,7 @@ function visualAuditInstruction(auditCapability, report) {
     const firstUnchecked = nextUnprocessedPage() || 1;
     return `整组审计已通过。现在只对第 ${firstUnchecked} 页做浏览器测量和方案兑现检查，调用 ${auditCapability}，参数为 {"auditAttempt":${nextAttempt},"page":${firstUnchecked}}。${resultSemantics}`;
   }
+  const diagnosis = report.repairReview?.findings?.map(item=>item.message).join('；');
   const issues = (report.issues || []).map((issue) => {
     const details = [
       compactAuditDetail(issue.expected) !== undefined ? `期望=${JSON.stringify(compactAuditDetail(issue.expected))}` : '',
@@ -84,6 +94,7 @@ function visualAuditInstruction(auditCapability, report) {
     return [[issue.code, issue.message].filter(Boolean).join('：'), details].filter(Boolean).join('（') + (details ? '）' : '');
   }).filter(Boolean).join('；') || '页面尺寸检查未通过';
   const hasUnrenderedOrnament = (report.issues || []).some((issue) => issue.code === 'DECORATION_PLAN_NOT_RENDERED');
+  const diagnosisHint = diagnosis ? '本页视觉复核建议（仅供布局参考，保留事实和页序）'+diagnosis+'。' : '';
   const ornamentRepairHint = hasUnrenderedOrnament
     ? '装饰未呈现时，先读 actual.candidates：没有候选就添加正确标记；placement 不同就修正标记和位置；候选 visible=false 时按 display、visibility、opacity、hasVisualTreatment、ancestorsVisible 和 clippedRect 修复实际原因。仅有 data-ornament 属性不算通过；页面外 CSS 不可改时，使用已有样式类或在本页元素上写可见的行内样式，不能添加无样式的新 class 或空占位元素。'
     : '';
@@ -95,9 +106,9 @@ function visualAuditInstruction(auditCapability, report) {
   const repeatedRepairHint = Number(report.repeatedRepairPage) > 0
     ? `第 ${Number(report.repeatedRepairPage)} 页刚提交过完全相同的替换内容，服务端已拒绝重复写入；本次必须改变实现，或先处理其他失败页。`
     : '';
-  const allIssuesScoped = (report.issues || []).length > 0 && (report.issues || []).every((issue) => AI_VISUAL_PAGE_REPAIR_ISSUE_CODES.has(issue.code) && Number.isInteger(Number(issue.page)) && Number(issue.page) > 0);
+  const allIssuesScoped = scopedRepairPages(report).length > 0;
   const pages = [...new Set((report.issues || []).map((issue) => Number(issue.page)).filter((page) => Number.isInteger(page) && page > 0))];
-  if (Number(report.scopePage) > 0 && allIssuesScoped && pages.includes(Number(report.scopePage))) return `第 ${Number(report.scopePage)} 页审计未通过：${issues}。${ornamentRepairHint}${decorationSpaceRepairHint}${repeatedRepairHint}该页已成功修复 ${Number(report.repairAttempts) || 0}/${Number(report.maxRepairAttemptsPerPage) || 3} 次。只用 operation=replace-page 替换第 ${Number(report.scopePage)} 页，content 只包含该页完整根元素 <section class="page" data-page="${Number(report.scopePage)}">…</section>；保留该页全部事实、原角色和顺序，并保留页面外 CSS、主题和其他页原样不动。修改实际问题后，用 {"auditAttempt":${nextAttempt},"page":${Number(report.scopePage)}} 重审同一页。${resultSemantics}`;
+  if (Number(report.scopePage) > 0 && allIssuesScoped && pages.includes(Number(report.scopePage))) return `第 ${Number(report.scopePage)} 页审计未通过：${issues}。${diagnosisHint}${ornamentRepairHint}${decorationSpaceRepairHint}${repeatedRepairHint}该页已成功修复 ${Number(report.repairAttempts) || 0}/${Number(report.maxRepairAttemptsPerPage) || 3} 次。只用 operation=replace-page 替换第 ${Number(report.scopePage)} 页，content 只包含该页完整根元素 <section class="page" data-page="${Number(report.scopePage)}">…</section>；保留该页全部事实、原角色和顺序，并保留页面外 CSS、主题和其他页原样不动。修改实际问题后，用 {"auditAttempt":${nextAttempt},"page":${Number(report.scopePage)}} 重审同一页。${resultSemantics}`;
   if (Number(report.scopePage) > 0 && allIssuesScoped && pages.length) {
     const page = pages[0];
     return `审计未通过：${issues}。先按报告中的页码和实测值修复第 ${page} 页，然后调用 ${auditCapability} 重新审计当前阶段。${resultSemantics}`;
@@ -117,7 +128,7 @@ function generationInstruction({ sourceRead, documentStarted, documentFinished, 
   if (!documentStarted) return `资料已读取。现在开始一次完整的单 Agent ${documentLabel}生成会话：先用 cap_filesystem_project_document_write 的 begin 操作建立文档。不要返回 final。${auditInstruction}`;
   if (documentFinished) return `文档 ${outputPath} 已完成 finish。现在只返回严格合法的 {"type":"final","assistantReply":"已完成 AI 视觉 HTML 生成"}，不要调用工具，不要输出 HTML/CSS。`;
   if (pageCount < minPages) return `当前检测到 ${pageCount} 页，至少需要 ${minPages} 页（故事板基准 ${targetPageCount} 页，允许范围 ${minPages}–${maxPages} 页）。继续用 cap_filesystem_project_document_write 的 append 原样追加下一段完整 HTML/CSS，单个 content 不超过 ${AI_VISUAL_DOCUMENT_CHUNK_MAX_CHARS} 字符。当前仍未完成 ${documentLabel}，不要返回 final。每个 append 使用新的 requestId，并根据上一次工具结果填写 expectedRevision。服务端会自动注入固定的 resourceId、path 和 sessionId。${auditInstruction}`;
-  if (pageCount >= maxPages) return `当前检测到 ${pageCount} 页，已经达到允许上限 ${maxPages} 页（故事板基准 ${targetPageCount} 页）。禁止继续追加新的 .page 页面、重复文案或空白页；只在确有必要时补全非页面闭合标签，然后${auditCapability ? `先调用 ${auditCapability} 审计` : '立即'}，通过后才能用 cap_filesystem_project_document_write 的 finish 结束会话。${auditInstruction}`;
+  if (pageCount >= maxPages) return `当前检测到 ${pageCount} 页，已经达到允许上限 ${maxPages} 页（故事板基准 ${targetPageCount} 页）。禁止继续追加新的 .page 页面、重复文案或空白页；只在确有必要时补全非页面闭合标签，然后${auditCapability ? `先调用 ${auditCapability} 审计，通过后才能` : '立即'}用 cap_filesystem_project_document_write 的 finish 结束会话。${auditInstruction}`;
   return `当前检测到 ${pageCount} 页，已落在允许范围 ${minPages}–${maxPages} 页（故事板基准 ${targetPageCount} 页）。检查 ${outputPath} 是否已经包含完整主题 CSS、所有页面结构、闭合标签和可见主题装饰；如果还没写完，只能继续 append 尚未完成的内容，并确保不会让页面数超过 ${maxPages}。${auditInstruction}不要为了凑页数添加空白页、重复文案或虚构事实。`;
 }
 
@@ -149,6 +160,27 @@ ${nativeTools ? '- 工具调用必须使用 API 提供的原生 function tool；
 
 export function filterAiVisualGenerationCatalog(catalog = [], documentWriteCapability = AI_VISUAL_DOCUMENT_WRITE, auditCapability = '') {
   return (Array.isArray(catalog) ? catalog : []).filter((item) => [AI_VISUAL_PROJECT_READ, documentWriteCapability, auditCapability].filter(Boolean).includes(item.capability));
+}
+
+// Only restore missing envelope delimiters. Never guess partial HTML or CSS.
+export function recoverCompleteAppend(result) {
+  if (typeof result?.content !== 'string') return result;
+  for (const suffix of ['','}}]}','}]}',']}','}']) {
+    try {
+      const content = result.content.trimEnd()+suffix;
+      const envelope = JSON.parse(content);
+      const args = envelope.requests?.[0]?.arguments;
+      if (envelope.type==='tool_requests' && envelope.requests.length===1 &&
+          envelope.requests[0].capability===AI_VISUAL_DOCUMENT_WRITE && args?.operation==='append' &&
+          typeof args.content==='string' && args.content.length<=AI_VISUAL_DOCUMENT_CHUNK_MAX_CHARS &&
+          /(?:<body\b[^>]*>|<!--\s*CARD-PAGE:\d+:END\s*-->|<\/(?:body|html)>)\s*$/i.test(args.content)) {
+        // Only normalize the local parser input. Keep the gateway response and usage intact.
+        return {...result,content,finishReason:undefined,finish_reason:undefined};
+      }
+      return result;
+    } catch { /* Incomplete payloads use bounded regeneration. */ }
+  }
+  return result;
 }
 
 export function shouldUseAiVisualPlanningThinking({ sourceRead = false, documentStarted = false, planningThinkingUsed = false } = {}) {
@@ -212,6 +244,7 @@ export async function runAiVisualDocumentAgent({
   let repeatedRepairRecovery = null;
   let repeatedRepairRejections = 0;
   let lastModelResult = null;
+  const social = entryPoint === 'social-card-ai-visual-generation';
   let planningThinkingUsed = false;
 
   const describePendingOperation = (operation, args = {}) => {
@@ -270,15 +303,24 @@ export async function runAiVisualDocumentAgent({
     return `${error?.code || 'MODEL_RESPONSE_INVALID'}：${error?.message || '响应不符合要求'}${issueText}`.slice(0, 900);
   };
 
-  const jsonRecoveryInstruction = (error, attempt, maxAttempts) => `上一条模型响应无法安全解析为完整 JSON。第 ${attempt}/${maxAttempts} 次恢复。具体问题：${describeModelResponseError(error)}。只返回一个完整合法的 cap_filesystem_project_document_write append 工具请求；content 只放尚未写入的更短 HTML/CSS 分块，不超过 ${AI_VISUAL_DOCUMENT_CHUNK_MAX_CHARS} 字符；不要返回解释，不要返回完整 HTML。服务端会补齐 resourceId、path、sessionId、assistant_note 和 reason。`;
+  function terminalRecoveryInstruction() {
+    if (!social) return '';
+    if (documentFinished) return '文档已 finish。只返回合法的 final JSON，不再调用工具。';
+    if (Number(getPageCount())>=maxPages) return '页面已齐。只补缺失的文档闭合标签，否则请求 finish，不再追加页面。';
+    return '';
+  }
+  const jsonRecoveryInstruction = (error, attempt, maxAttempts) => terminalRecoveryInstruction() || `上一条模型响应无法安全解析为完整 JSON。第 ${attempt}/${maxAttempts} 次恢复。具体问题：${describeModelResponseError(error)}。只返回一个完整合法的 cap_filesystem_project_document_write append 工具请求；content 只放尚未写入的更短 HTML/CSS 分块，不超过 ${social ? Math.floor(6000/attempt) : AI_VISUAL_DOCUMENT_CHUNK_MAX_CHARS} 字符；不要返回解释，不要返回完整 HTML。服务端会补齐 resourceId、path、sessionId、assistant_note 和 reason。`;
 
   const protocolRecoveryInstruction = (parsed, error) => {
+    const terminal = terminalRecoveryInstruction();
+    if (terminal) return terminal;
     const detail = describeModelResponseError(error);
     if (parsed?.type === 'final') return `上一条响应 JSON 语法正确，但 final 信封不符合协议。具体问题：${detail}。只返回完整合法的 {"type":"final","assistantReply":"阶段已完成"}，不要调用工具，不要输出解释。`;
     return `上一条响应 JSON 语法正确，但工具请求信封不符合协议。具体问题：${detail}。只返回一个完整合法的 cap_filesystem_project_document_write append 工具请求；必须保留外层 requestId、capability、arguments.operation 和 append 的 content。assistant_note、reason、resourceId、path、sessionId 可以省略，服务端会自动补齐；不要返回解释。`;
   };
 
   const parseAndValidateVisualEnvelope = async ({ result, history, step, signal, label }) => {
+    if (social) result = recoverCompleteAppend(result);
     const parsed = await parseModelJsonWithRepair(result, {
       store,
       label,
@@ -287,9 +329,10 @@ export async function runAiVisualDocumentAgent({
       maxRepairAttempts: 2,
       repair: async (error, { attempt, maxAttempts }) => {
         onProgress(`AI 视觉 Agent 输出结构异常，第 ${attempt} 次反馈具体错误并缩短分块…`);
-        const recoveryResult = await complete({ history, step, signal, instruction: jsonRecoveryInstruction(error, attempt, maxAttempts) });
+        const recoveryResult = await complete({ history, step, signal, outputMaxTokens: social && error.code==='MODEL_JSON_TRUNCATED' ? Math.min(8192,Math.ceil((result.usage?.completion_tokens || 5000)*1.5)) : AI_VISUAL_AGENT_OUTPUT_MAX_TOKENS,
+          instruction: jsonRecoveryInstruction(error, attempt, maxAttempts) });
         lastModelResult = recoveryResult;
-        return recoveryResult;
+        return social ? recoverCompleteAppend(recoveryResult) : recoveryResult;
       },
     });
     try {
@@ -307,7 +350,7 @@ export async function runAiVisualDocumentAgent({
         repair: async (jsonError, { attempt, maxAttempts }) => {
           const recoveryResult = await complete({ history, step, signal, instruction: jsonRecoveryInstruction(jsonError, attempt, maxAttempts) });
           lastModelResult = recoveryResult;
-          return recoveryResult;
+          return social ? recoverCompleteAppend(recoveryResult) : recoveryResult;
         },
       });
       return validateAgentEnvelope(normalizeAgentEnvelope(correctedParsed), { maxRequests: 1 });
@@ -352,7 +395,11 @@ export async function runAiVisualDocumentAgent({
       }
       if (event?.type === 'tool.completed' && event?.capability === documentWriteCapability) {
         if (pendingOperation === 'begin') documentStarted = true;
-        if (pendingOperation === 'abort') { documentStarted = false; documentFinished = false; }
+        if (pendingOperation === 'abort') {
+          documentStarted = false;
+          documentFinished = false;
+          if (social) planningThinkingUsed = false;
+        }
         if (pendingOperation === 'finish') documentFinished = true;
         if (pendingOperation === 'replace-page') repeatedRepairRejections = 0;
         if (pendingOperation === 'replace-page') onProgress(`AI 视觉 Agent 已提交 ${pendingOperationDetail} 局部修复，准备复审该页…`);
@@ -407,7 +454,9 @@ export async function runAiVisualDocumentAgent({
         }, { maxRequests: 1 });
       }
 
-      const usePlanningThinking = shouldUseAiVisualPlanningThinking({ sourceRead, documentStarted, planningThinkingUsed });
+      const pageCount = Number(getPageCount()) || 0;
+      const canAppendPage = !documentFinished && pageCount<maxPages;
+      const usePlanningThinking = (!social || canAppendPage) && shouldUseAiVisualPlanningThinking({ sourceRead, documentStarted, planningThinkingUsed });
       planningThinkingUsed = true;
       const repeatedRepair = repeatedRepairRecovery;
       repeatedRepairRecovery = null;
@@ -418,13 +467,17 @@ export async function runAiVisualDocumentAgent({
         onProgress(`AI 视觉 Agent ${message}`);
         throw new AgentContractError('AGENT_BUDGET_EXCEEDED', message);
       }
-      const instruction = generationInstruction({ sourceRead, documentStarted, documentFinished, pageCount: Number(getPageCount()) || 0, targetPageCount, minPages, maxPages, outputPath, documentLabel, auditCapability, auditReport: getVisualAuditResult() });
+      const instruction = generationInstruction({ sourceRead, documentStarted, documentFinished, pageCount, targetPageCount, minPages, maxPages, outputPath, documentLabel, auditCapability, auditReport: getVisualAuditResult() });
       const repairRecoveryInstruction = repeatedRepair
         ? `服务端拒绝了第 ${repeatedRepair.page} 页上一条完全相同的 replace-page。本轮禁止原生工具调用。请读取对话里的最新浏览器审计报告，针对报告中的实际坐标或可见性原因实质修改被指出的元素；不能只改空格、注释、requestId 或无关样式。只返回一个严格合法的 tool_requests JSON，调用 ${documentWriteCapability} 的 replace-page，page=${repeatedRepair.page}，content 为该页完整根元素；使用新的 requestId。不要 append、abort、修改其他页或重复已拒绝的页面内容。`
         : '';
       if (repeatedRepair) onProgress(`AI 视觉 Agent 正在用结构化请求重写第 ${repeatedRepair.page} 页，依据审计结果修正实际元素…`);
       const nativeCallEnabled = nativeTools && !repeatedRepair;
-      let result = await complete({ history, step, signal, emit, native: nativeCallEnabled, thinking: usePlanningThinking, instruction: `${instruction}${repairRecoveryInstruction ? `\n\n${repairRecoveryInstruction}` : ''}` });
+      let result = await complete({ history, step, signal, emit, native: nativeCallEnabled, thinking: usePlanningThinking,
+        outputMaxTokens: social && usePlanningThinking ? 8192 : AI_VISUAL_AGENT_OUTPUT_MAX_TOKENS,
+        instruction: (social && canAppendPage ? (usePlanningThinking
+          ? '首个 append 只写文档头、全局视觉变量、公共组件和基础排版，结束于 <body>。不写单页样式。'
+          : '每次只追加未完成的一页，专属 CSS 放在对应 section 内并用 .page[data-page="N"] 限定。不要重写已提交的内容。') : '') + `${instruction}${repairRecoveryInstruction ? `\n\n${repairRecoveryInstruction}` : ''}` });
       lastModelResult = result;
       if (nativeCallEnabled && result?.toolCalls?.length) {
         const call = result.toolCalls[0];
@@ -444,7 +497,7 @@ export async function runAiVisualDocumentAgent({
           setPendingOperation(operation, call.input);
         }
         if (capability === auditCapability) setPendingOperation('audit', call.input);
-        return { nativeTools: true, content: result.content || '', toolCalls: result.toolCalls };
+        return nativeModelTurn(result);
       }
       let parsed = await parseAndValidateVisualEnvelope({ result, history, step, signal, label: 'AI 视觉 Agent' });
       let recoveryAttempts = 0;
@@ -496,8 +549,7 @@ export async function runAiVisualDocumentAgent({
         }
         const operation = String(request.arguments?.operation || '');
         const currentAudit = getVisualAuditResult();
-        const allIssuesScoped = (currentAudit?.issues || []).length > 0 && (currentAudit?.issues || []).every((issue) => AI_VISUAL_PAGE_REPAIR_ISSUE_CODES.has(issue.code) && Number.isInteger(Number(issue.page)) && Number(issue.page) > 0);
-        const failedPages = allIssuesScoped ? [...new Set((currentAudit?.issues || []).map((issue) => Number(issue.page)))] : [];
+        const failedPages = scopedRepairPages(currentAudit);
         const exhaustedPages = new Set((currentAudit?.exhaustedPages || []).map(Number));
         const requestedRepairPage = Number(request.arguments?.page);
         const pageRepairAllowed = operation === 'replace-page'

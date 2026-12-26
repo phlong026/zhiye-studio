@@ -1,15 +1,18 @@
+import { curatedNoteParts } from '../../../../public/src/core/curated-note.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { G_SOCIAL_MATERIAL_CAPS, isFreshForBatch, clusterItems, preselection, selectSocialCandidates, selectSocialPool, buildHotspotAtlas, loadStableBatchEvents } from '../../../features/research/index.mjs';
+import { G_SOCIAL_MATERIAL_CAPS, isFreshForBatch, preselection, selectSocialCandidates, selectSocialPool, buildHotspotAtlas, loadStableBatchEvents } from '../../../features/research/index.mjs';
 import { EVENT_HEAT_RANKING_VERSION, buildEventHeatRanking, loadPreviousEventHeatItems, materializeStableEvents, isResearchEligibleHotspot } from '../../../features/research/index.mjs';
 import { buildBatchPipelineStatus } from '../../../features/batches/index.mjs';
 import { getBatchDeleteImpact, deleteBatchPermanently } from '../../../features/batches/index.mjs';
 import { buildEventResolutionOperationsMetrics, readEventResolutionReview } from '../../../features/research/index.mjs';
 import { buildTopicScoreOperationsMetrics } from '../../../features/research/index.mjs';
 import { buildBatchSelectionTrace } from '../../../features/research/application/batch-selection-trace.mjs';
+import { buildResearchFlowOverview } from '../../../features/research/application/research-flow-overview.mjs';
 import { displayItemsForTopicGroups } from '../../../features/research/index.mjs';
 import { selectBatchSourceGroups } from '../../../features/collection/application/batch-source-selection.mjs';
 import { inspectRsshubEnvironment } from '../../integrations/rsshub-installer.mjs';
+import { curatedRadarReusePlan } from '../../../features/batches/application/auto-pipeline.mjs';
 import { respond, boundedLimit } from '../route-helpers.mjs';
 
 function compactEventHeatItem(item) {
@@ -34,8 +37,37 @@ function cacheJson(file, value) {
   } catch { /* Cache writes are optional; callers can still return the computed response. */ }
 }
 
+function mergeCuratedText(base, blocks = []) {
+  let note = String(base || '').trim();
+  for (const block of blocks) {
+    const value = String(block || '').trim();
+    if (!value || note.includes(value)) continue;
+    note = note ? `${note}\n${value}` : value;
+  }
+  return note;
+}
+
+function mergeCuratedIntent(base, value) {
+  let note = String(base || '').trim();
+  const seen = new Set(note.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+  for (const raw of String(value || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || seen.has(line)) continue;
+    seen.add(line);
+    note = note ? `${note}\n${line}` : line;
+  }
+  return note;
+}
+
+function importCuratedRadarSelection({ store, batch, selection }) {
+  const existing = new Set((batch.hotspots || []).map((hotspot) => hotspot.source));
+  const items = selection.items.filter((item) => !existing.has(item.sourceKey));
+  if (items.length) store.addHotspots(batch.id, 'radar-curated', items);
+  return { added: items.length, skipped: selection.items.length - items.length, itemCount: selection.items.length, eventCount: selection.events.length };
+}
+
 export async function handleBatchRoutes({ request, response, pathname, searchParams, root, store, jobs, body, json,
-  batchWorkdir, decorateBatch, batchMaxAgeHours, config, buildStatus = buildBatchPipelineStatus }) {
+  batchWorkdir, decorateBatch, batchMaxAgeHours, config, radar = null, models, buildStatus = buildBatchPipelineStatus }) {
   const selectionTraceForBatch = (batch) => buildBatchSelectionTrace({
     batch, workdir: batchWorkdir(batch), hotspots: batch.hotspots,
     articleCandidates: store.listCandidates(batch.id, 'article').map((candidate) => candidate.composite
@@ -50,7 +82,10 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
     inPool: track.inPool, status: track.status, reason: track.reason,
     lastStage: track.stages.at(-1)?.stage || '',
   });
-  if (request.method === 'GET' && pathname === '/api/batches') return respond(json, response, 200, store.listBatches(boundedLimit(searchParams,60,500)));
+  if (request.method === 'GET' && pathname === '/api/batches') {
+    const includeDaily = ['1', 'true'].includes(String(searchParams.get('includeDaily') || '').toLowerCase());
+    return respond(json, response, 200, store.listBatches(boundedLimit(searchParams, 60, 500), { includeDaily }));
+  }
   if (request.method === 'GET' && pathname === '/api/event-resolution-metrics') {
     return respond(json, response, 200, buildEventResolutionOperationsMetrics({ store, workspaceRoot: root, days: searchParams.get('days') || 7 }));
   }
@@ -62,13 +97,70 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
     const date = /^\d{4}-\d{2}-\d{2}$/.test(input.date ?? '') ? input.date : new Date().toISOString().slice(0, 10);
     return respond(json, response, 201, store.createBatch({ date, title: input.title, note: input.note }));
   }
+  if (request.method === 'POST' && pathname === '/api/batches/curated') {
+    try {
+      const input = await body(request);
+      if (Object.hasOwn(input, 'outputKind')) return respond(json, response, 400, { error: '雷达创作已自动分流，请移除 outputKind' });
+      const prepared = await radar?.prepareCuratedTopics?.(input.radarLink, models);
+      const selection = prepared?.selection || radar?.curatedSelection?.(input.radarLink);
+      if (!selection?.items?.length) return respond(json, response, 400, { error: '没有找到可导入的雷达选题素材，请重新选择事件或选题' });
+      const tracks = ['article', 'social_cards'];
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(input.date ?? '') ? input.date : new Date().toISOString().slice(0, 10);
+      const first = selection.events[0] || {};
+      const defaultTitle = `创作记录｜${first.topic?.title || first.eventTitle || '雷达选题'}`;
+      const userCreativeIntent = String(input.note || '').trim();
+      const selectionContext = (Array.isArray(selection.noteBlocks) ? selection.noteBlocks : []).join('\n').trim();
+      const batch = store.createBatch({
+        date, title: String(input.title || '').trim() || defaultTitle,
+        note: userCreativeIntent,
+        userCreativeIntent,
+        selectionContext,
+        requestedTracks: tracks.length ? tracks : ['article'], curationMode: 'radar',
+      });
+      const imported = importCuratedRadarSelection({ store, batch, selection });
+      radar?.linkBatch?.(batch.id, selection.link);
+      return respond(json, response, 201, { ...store.getBatch(batch.id), radar_selection: { ...imported, topicWarnings: prepared?.warnings || [], events: selection.events.map(({ eventId, eventTitle, topic, itemIds }) => ({ eventId, eventTitle, topic, itemCount: itemIds.length })) } });
+    } catch (error) { return respond(json, response, 400, { error: error.message }); }
+  }
+  const curatedSelectionMatch = pathname.match(/^\/api\/batches\/([^/]+)\/radar-selection$/);
+  if (curatedSelectionMatch && request.method === 'POST') {
+    const batchId = decodeURIComponent(curatedSelectionMatch[1]);
+    const batch = store.getBatch(batchId);
+    if (!batch) return respond(json, response, 404, { error: '批次不存在' });
+    if (batch.batch_type !== 'regular' || batch.curation_mode !== 'radar') {
+      return respond(json, response, 400, { error: '只能把雷达选题加入创作记录；突发专题和常规采集批次不接收该操作' });
+    }
+    if (store.listCandidates?.(batch.id).length && !(batch.status === 'draft' && batch.stage === 'synthesis'
+      && store.listCandidates(batch.id).every(candidate => candidate.tracks?.every(track =>
+        track.status === 'pooled' && ['雷达事件', '工具图文', '事件图文'].includes(track.pool_role))))) {
+      return respond(json, response, 409, { error: '该创作记录已经开始生成候选，请新建创作记录或移除候选后再追加选题' });
+    }
+    try {
+      const input = await body(request);
+      const prepared = await radar?.prepareCuratedTopics?.(input.radarLink, models);
+      const selection = prepared?.selection || radar?.curatedSelection?.(input.radarLink);
+      if (!selection?.items?.length) return respond(json, response, 400, { error: '没有找到可导入的雷达选题素材，请重新选择事件或选题' });
+      const imported = importCuratedRadarSelection({ store, batch, selection });
+      const previous = curatedNoteParts(batch);
+      const userCreativeIntent = mergeCuratedIntent(previous.intent, input.note);
+      const selectionContext = mergeCuratedText(previous.context, selection.noteBlocks);
+      if (userCreativeIntent !== (batch.user_creative_intent || '') || selectionContext !== (batch.selection_context || '')
+        || userCreativeIntent !== (batch.note || '')) {
+        store.updateBatch(batch.id, { user_creative_intent: userCreativeIntent, selection_context: selectionContext, note: userCreativeIntent });
+      }
+      radar?.linkBatch?.(batch.id, selection.link);
+      return respond(json, response, 200, { ...store.getBatch(batch.id), radar_selection: { ...imported, topicWarnings: prepared?.warnings || [], events: selection.events.map(({ eventId, eventTitle, topic, itemIds }) => ({ eventId, eventTitle, topic, itemCount: itemIds.length })) } });
+    } catch (error) { return respond(json, response, 400, { error: error.message }); }
+  }
   if (request.method === 'POST' && pathname === '/api/batches/breaking') {
     const input = await body(request);
     const date = /^\d{4}-\d{2}-\d{2}$/.test(input.date ?? '') ? input.date : new Date().toISOString().slice(0, 10);
     try {
-      return respond(json, response, 201, store.createBreakingBatch({ date, title: input.title, note: input.note,
+      const batch = store.createBreakingBatch({ date, title: input.title, note: input.note,
         urls: Array.isArray(input.urls) ? input.urls : String(input.urls || '').split(/\r?\n/),
-        requestedTracks: Array.isArray(input.requestedTracks) ? input.requestedTracks : ['article'] }));
+        requestedTracks: Array.isArray(input.requestedTracks) ? input.requestedTracks : ['article'] });
+      if (input.radarLink) radar?.linkBatch(batch.id, input.radarLink);
+      return respond(json, response, 201, batch);
     } catch (error) { return respond(json, response, 400, { error: error.message }); }
   }
   const batchMatch = pathname.match(/^\/api\/batches\/([^/]+)$/);
@@ -87,9 +179,13 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
         const cardCount=cardItems.filter((item)=>!skippedEventIds.has(String(item.event_id))).length;
         batch.event_cards = { count: cardTotal ? Math.min(cardCount, cardTotal) : 0, total: cardTotal, skipped: skippedEventIds.size };
       } catch { batch.event_cards = { count: 0, total: 0 }; }
+      if (batch.curation_mode === 'radar') {
+        try { batch.curated_reuse = curatedRadarReusePlan({ store, batchId: batch.id }); } catch { batch.curated_reuse = null; }
+      }
       batch.pipeline_status = buildStatus({ hotspotCount: batch.ai_status.total, tagged: batch.ai_status.tagged,
         total: batch.ai_status.total, cardsCount: batch.event_cards.count, cardsTotal: batch.event_cards.total,
         latestResearch: batch.ai_status.latestResearch, failures: batch.pipeline_failures });
+      try { batch.research_flow = buildResearchFlowOverview(batchWorkdir(batch)); } catch { batch.research_flow = null; }
     }
     return respond(json, response, batch ? 200 : 404, batch ?? { error: '批次不存在' });
   }
@@ -122,7 +218,7 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
     const input = await body(request);
     // 批次不再拥有第二套来源选择状态；来源台账中的 enabled 才是唯一准入条件。
     // 保留固定入口集合只是为了兼容旧客户端的响应字段，不采信 input.sources 的子集。
-    const requestedSources = ['reddit', 'paper', 'rsshub', 'x', 'wechat', 'github'];
+    const requestedSources = ['reddit', 'paper', 'rsshub', 'x', 'wechat', 'github', 'github-ai', 'weibo-hot'];
     const rsshub = await inspectRsshubEnvironment(config?.rsshub || {});
     const selection = selectBatchSourceGroups(requestedSources, store.listCollectionSources(), {
       rsshubReady: rsshub.ready,

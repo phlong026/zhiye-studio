@@ -1,15 +1,24 @@
 import fs from "node:fs";
+import { missingStartupDependencies } from "../runtime/startup-dependencies.mjs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+const missing = missingStartupDependencies(root);
+if (missing.length) {
+  console.error("缺少启动依赖 " + missing.join("、") + "。请在 " + root + " 运行 npm install 后重新构建。");
+  process.exit(1);
+}
 const publicDir = path.join(root, "public");
 const cssSourceDir = path.join(publicDir, "styles");
 const generatedStyleDir = path.join(publicDir, "assets", "styles");
+const docxBrowserBundle = path.join(root, "node_modules", "docx", "dist", "index.iife.js");
+const docxPublicBundle = path.join(publicDir, "vendor", "docx.iife.js");
+if (fs.existsSync(docxBrowserBundle)) fs.copyFileSync(docxBrowserBundle, docxPublicBundle);
 const legacyStylePath = path.join(publicDir, "styles.css");
 const generatedStyles = {
-  "common.css": ["tokens-base.css", "chrome.css", "production.css", "office-desktop.css"],
+  "common.css": ["tokens-base.css", "chrome.css", "production.css", "office-desktop.css", "design-system.css", "creator-layout.css"],
   "office.css": ["office-workspaces.css"],
   "social.css": ["social-card.css"],
   "topics.css": ["topics-accessibility.css"],

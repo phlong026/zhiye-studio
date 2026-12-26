@@ -1,12 +1,14 @@
+import { nativeModelTurn } from '../agent/model-events.mjs';
 import { buildConversationToolCatalog, buildNativeToolDefinitions, providerSupportsNativeTools, providerSupportsToolCallStreaming } from '../agent/tool-catalog.mjs';
 import { buildFormUpdateTool, createFormUpdateHandler, normalizeFormState } from '../agent/form-update-tool.mjs';
 import { CONVERSATION_FINISH_CAPABILITY, buildConversationFinishTool, createConversationFinishHandler } from '../agent/conversation-finish-tool.mjs';
 import { runSkill } from '../agent/harness.mjs';
 import { selectionPrompt } from '../skills/skill-prompt.mjs';
 import { formatAccountContext } from '../../shared/domain/account-context-model.mjs';
+import { DEFAULT_TOPIC_SCORING_FORMULA, TOPIC_SCORING_FORMULA_VERSION } from '../../shared/domain/topic-scoring.mjs';
 import { getAccountContext } from './account-context-service.mjs';
 
-export const ACCOUNT_CONTEXT_AGENT_SKILL = 'account-context-assistant';
+const ACCOUNT_CONTEXT_AGENT_SKILL = 'account-context-assistant';
 const FORM_UPDATE_CAPABILITY = 'cap_agent_form_update';
 
 const FORM_FIELDS = Object.freeze({
@@ -47,7 +49,7 @@ function currentStageFor(state = {}) {
   if (!String(state.followReason || '').trim() || !String(state.conversionBridge || '').trim()) return 'followReason';
   let scoring = {};
   try { scoring = JSON.parse(String(state.scoring || '{}')); } catch { /* 评分字段由表单校验 */ }
-  if (!Object.keys(scoring.categoryPreference || {}).length) return 'scoring';
+  if (!Object.keys(scoring.categoryPreference || {}).length || scoring.formulaVersion !== TOPIC_SCORING_FORMULA_VERSION) return 'scoring';
   return 'complete';
 }
 
@@ -114,6 +116,10 @@ export async function runAccountContextAgentTurn({ gateway, store, registry, pro
       } catch { /* 由表单工具返回标准 JSON 校验错误 */ }
       if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return operation;
       const merged = { ...current };
+      if (current.formulaVersion !== TOPIC_SCORING_FORMULA_VERSION) {
+        merged.formulaVersion = TOPIC_SCORING_FORMULA_VERSION;
+        merged.formula = DEFAULT_TOPIC_SCORING_FORMULA;
+      }
       for (const field of ['categoryPreference', 'marketScopeCategoryPreference']) {
         if (Object.prototype.hasOwnProperty.call(incoming, field)) merged[field] = incoming[field];
       }
@@ -158,7 +164,7 @@ export async function runAccountContextAgentTurn({ gateway, store, registry, pro
       lastResult = providerSupportsToolCallStreaming(gateway, providerName) && typeof gateway.streamComplete === 'function'
         ? await runGateway.streamComplete(input, () => {}, (text) => emit('thinking', { text }))
         : await runGateway.complete(input);
-      return { nativeTools: true, content: lastResult.content || '', toolCalls: lastResult.toolCalls };
+      return nativeModelTurn(lastResult);
     },
   });
   if (run.type !== 'final') return { reply: '我已保留当前草案，请继续回答上一个问题。', draft: profileDraftFromState(formState.value), stage: formState.value.currentStage, updated: originalState !== JSON.stringify(normalizeFormState(formState.value, FORM_FIELDS)), limited: true, agentRunId: run.agentRunId, toolCalls: run.toolCalls };

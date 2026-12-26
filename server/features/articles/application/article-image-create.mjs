@@ -24,7 +24,7 @@ function imageTerms(value) {
   return terms;
 }
 
-export function selectArticleImageSource(image, sources=[]) {
+function selectArticleImageSource(image, sources=[]) {
   const target=imageTerms(`${image?.content||''} ${image?.suggestedSource||''}`);
   const ranked=(Array.isArray(sources)?sources:[]).map((source)=>{
     const url=String(source?.final_url||source?.url||'').trim();
@@ -58,7 +58,7 @@ function validateSpec(mode,spec) {
     if(items.length<2||items.length>8)throw new Error('时间轴或数据卡必须包含 2–8 项');
     const normalized=items.map((item)=>({label:String(item?.label||'').trim().slice(0,40),value:String(item?.value||'').trim().slice(0,80)}));
     if(normalized.some((item)=>!item.label||!item.value))throw new Error('每项都需要非空 label 和 value');
-    return {kind:'datacard', style:mode==='manga-datacard'?'manga':'plain', title:String(spec.title||'').trim().slice(0,60), items:normalized};
+    return {kind:mode === 'timeline' ? 'timeline' : 'datacard', style:mode==='manga-datacard'?'manga':'plain', title:String(spec.title||'').trim().slice(0,60), items:normalized};
   }
   if(mode==='erdiagram')return normalizeErDiagram(spec);
   if(mode==='diagram'){
@@ -107,7 +107,7 @@ function normalizeIllustration(input){
   return {mimeType,base64};
 }
 
-export async function createArticleImageAsset({workspaceRoot,workdir,imageId,input={},sources=[],saveLocalImage}) {
+export async function createArticleImageAsset({workspaceRoot,workdir,imageId,design=null,input={},sources=[],saveLocalImage}) {
   const workspace=getImageWorkspace(workdir),slot=workspace.items.find((item)=>item.id===imageId);
   if(!slot)throw new Error('配图占位不存在');
   const mode=String(input.mode||'');
@@ -120,7 +120,7 @@ export async function createArticleImageAsset({workspaceRoot,workdir,imageId,inp
     if(captured.status!=='ok'||!captured.base64)throw new Error('网页截图没有产生图片');
     source=selected?`${selected.title||captured.title||'选题采集来源'} · ${captured.url}`:captured.url;
     generation={...generation,mode:selected?'auto-source-capture':mode,title:captured.title,sourceUrl:captured.url,renderer:captured.provenance?.fetchMethod||'isolated-browser',...(selected?{selectedSourceId:selected.sourceId||'',selectedSourceTitle:selected.title||'',sourceMatchType:selected.matchType||'agent-source-selection',sourceMatchScore:selected.matchScore}: {})};
-    return saveLocalImage(workdir,imageId,{fileName:`${imageId.replace(':','-')}.png`,mimeType:'image/png',base64:captured.base64,source,copyright:'待确认',generation});
+    return saveLocalImage(workdir,imageId,{fileName:`${imageId.replace(':','-')}.png`,mimeType:'image/png',base64:captured.base64,source,copyright:'待确认',generation},{generated:true});
   }
   if(mode==='manga-datacard'&&slot.visualMode&&slot.visualMode!=='manga_datacard')throw new Error('该占位不是漫改风数据卡，不能使用 manga-datacard 模式');
   if(mode==='erdiagram'&&slot.visualMode&&slot.visualMode!=='er_diagram')throw new Error('该占位不是 ER 图，不能使用 erdiagram 模式');
@@ -131,7 +131,10 @@ export async function createArticleImageAsset({workspaceRoot,workdir,imageId,inp
   if(mode==='timeline'||mode==='datacard'||mode==='manga-datacard'||mode==='diagram'||mode==='erdiagram'){
     const illustration=mode==='manga-datacard'?normalizeIllustration(input.illustration):null;
     if(mode==='manga-datacard'&&!illustration)throw new Error('manga-datacard 需要无文字的 illustration 图片层');
-    ({localPath}=await generateArticleImage({workspaceRoot,workdir,slotId:imageId,generate:spec,ratio:slot.ratio,illustration}));
+    const rendered = await generateArticleImage({workspaceRoot,workdir,slotId:imageId,generate:spec,ratio:slot.ratio,illustration,design:design || slot.generation?.design});
+    localPath = rendered.localPath;
+    generation.design = rendered.design;
+    generation.imageVersion = rendered.imageVersion;
     generation={...generation,spec,...(illustration?{illustrationLayer:{mimeType:illustration.mimeType,source:'外部图像生成工具提供的无文字漫画背景'}}:{})};
   } else {
     const temp=fs.mkdtempSync(path.join(os.tmpdir(),'article-echarts-'));

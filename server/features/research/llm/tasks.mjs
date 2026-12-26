@@ -1,3 +1,4 @@
+import { completeTagRequest } from './shared-tag-request.mjs';
 import { isFreshForBatch } from '../index.mjs';
 import { isResearchEligibleHotspot } from '../domain/hotspot-pipeline-scope.mjs';
 import { selectionPrompt } from '../../../platform/skills/skill-prompt.mjs';
@@ -35,7 +36,7 @@ export function normalizeEventPart(value) {
   return String(value ?? '').toLowerCase().replace(/[\s|｜/\\,，.。;；:：!！?？'‘’"“”「」【】\[\]()（）<>《》]+/g, '').slice(0, 40);
 }
 
-export const ACTION_TYPES = Object.freeze(['发布','开源','融资','收购','裁员','诉讼','合作','获奖','政策','人事','产品更新','研究突破','争议回应','其他']);
+const ACTION_TYPES = Object.freeze(['发布','开源','融资','收购','裁员','诉讼','合作','获奖','政策','人事','产品更新','研究突破','争议回应','其他']);
 
 // actionType 必须是枚举单选；模型输出枚举外值时归一为“其他”，避免 what 维度分组键漂移。
 export function normalizeActionType(value) {
@@ -104,7 +105,7 @@ export async function tagBatch({ gateway, store, batchId, provider, limit, hotsp
   const batch = store.getBatch(batchId);
   if (!batch) throw new Error('批次不存在');
   // 超过有效时间窗口的旧闻不会进入研判，打标纯属浪费 token，直接跳过（仍保留在批次档案中）
-  const scoped = batch.hotspots.filter(isResearchEligibleHotspot);
+  const scoped = batch.hotspots.filter(item => isResearchEligibleHotspot(item));
   const fresh = scoped.filter((item) => isFreshForBatch(item, batch.batch_date, maxAgeHours));
   const staleCount = scoped.length - fresh.length;
   if (staleCount) onProgress(`已跳过 ${staleCount} 条超过各自来源时效范围的内容，不再打标；仍保留在历史档案`);
@@ -131,12 +132,12 @@ export async function tagBatch({ gateway, store, batchId, provider, limit, hotsp
   // 单批模型调用失败（超时 / 空内容 / 网络中断）不再拖垮整批：先按对侧 thinking 重试一次，
   // 仍失败则抛给上层标记跳过，批次结束后可用「继续打标」补打。
   async function completeChunk(chunk, thinking) {
-    const call = (useThinking) => gateway.complete({ provider, purpose: 'hotspot-tagging', batchId, jsonMode: true,
+    const call = (useThinking) => completeTagRequest(gateway, { provider, purpose: 'hotspot-tagging', batchId, jsonMode: true,
       thinking: useThinking ? true : undefined,
       maxOutputTokens: Math.min(600 + chunk.length * 850, providerConfig.maxOutputTokens), messages: [
         { role: 'system', content: tagSystem, protected: true },
         { role: 'user', content: JSON.stringify(chunk.map(buildTaggingInput)), protected: true },
-      ] });
+      ] }, force, onProgress);
     try {
       return await call(thinking);
     } catch (error) {

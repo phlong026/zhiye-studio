@@ -1,22 +1,18 @@
 <p align="center">
-  <img src="./docs/readme-banner.svg" alt="见字 editorial workbench: from signals and editorial judgment to publishable work" width="100%">
+  <img src="./docs/readme-banner.svg" alt="Jianzi content creation workbench for articles, social cards, and short posts" width="100%">
 </p>
 
-# 见字 · WeChat Editorial Workbench
+# 见字 · Jianzi Content Creation Workbench
 
 [中文](./README.md) · [English](./README.en.md)
 
-<p align="center"><strong>A local-first editorial workbench that takes a WeChat story from signal to publishable output.</strong></p>
-
-If you are tired of copying sources, decisions, and drafts between browser tabs and chat histories, 见字 keeps them together in one local editorial workflow:
-
-<p align="center">Discover <strong>→</strong> investigate <strong>→</strong> decide <strong>→</strong> write <strong>→</strong> review <strong>→</strong> format <strong>→</strong> deliver</p>
+Jianzi is a local-first workspace for independent creators and editorial teams. Collect sources, check claims, and decide whether a story works best as **an article, a set of social cards, or a short post**. Each format has its own topic pool and editor.
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT License"></a>
   <a href="./docs/user-guide.md#1-安装与启动"><img src="https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&amp;logoColor=white" alt="Platform: Windows 10/11"></a>
-  <a href="https://github.com/shiker1996/wechat-editroom/releases/latest"><img src="https://img.shields.io/github/v/release/shiker1996/wechat-editroom?label=latest%20release" alt="Latest release"></a>
-  <a href="https://github.com/shiker1996/wechat-editroom/releases"><img src="https://img.shields.io/github/downloads/shiker1996/wechat-editroom/total" alt="GitHub release downloads"></a>
+  <a href="https://github.com/shiker1996/jianzi-editroom/releases/latest"><img src="https://img.shields.io/github/v/release/shiker1996/jianzi-editroom?label=latest%20release" alt="Latest release"></a>
+  <a href="https://github.com/shiker1996/jianzi-editroom/releases"><img src="https://img.shields.io/github/downloads/shiker1996/jianzi-editroom/total" alt="GitHub release downloads"></a>
 </p>
 
 <p align="center">
@@ -24,55 +20,39 @@ If you are tired of copying sources, decisions, and drafts between browser tabs 
 </p>
 
 <p align="center">
-  <a href="https://github.com/shiker1996/wechat-editroom/releases/latest">Download the Windows app</a> ·
-  <a href="https://wechat-newsroom-guide.vercel.app/">Take the online tour</a> ·
-  <a href="https://github.com/shiker1996/wechat-editroom/issues">Report an issue</a>
+  <a href="https://github.com/shiker1996/jianzi-editroom/releases/latest">Download the Windows app</a> ·
+  <a href="https://wechat-newsroom-guide.vercel.app/">Visual beginner tutorial</a> ·
+  <a href="https://github.com/shiker1996/jianzi-editroom/issues">Report an issue</a>
 </p>
 
-## Who is it for?
+## What can you create?
 
-- Creators who publish regularly and want more than one-off AI drafts.
-- Small editorial teams that need sources, decisions, drafts, and deliverables in one place.
-- Writers who want articles, covers, social cards, and formatting in one repeatable flow.
+| Format | When to use it | What you get |
+| --- | --- | --- |
+| Articles | In-depth reporting, tutorials, and personal essays | A reviewed draft, WeChat Official Account HTML, a cover, and optional charts |
+| Social cards | Event timelines, tool walkthroughs, and visual explainers | A storyboard, individual images, and accompanying copy for platforms such as Xiaohongshu |
+| Short posts | Timely updates, clarifications, and commentary | A headline, body, and hashtags ready to copy to Toutiao after review |
 
-## What can it do?
+For a product launch, you might write a short post about a confirmed change, build a visual walkthrough from screenshots, or compare the release with earlier versions in an article. **Topic Overview** keeps the three pools separate so you can assess each angle on its own.
 
-### Start with signals, not a blank prompt
+### From sources to publication
 
-Connect RSS, RSSHub, Reddit, GitHub, or web sources and bring useful signals into one workspace. Sources can be tested, paused, and tracked.
+- **Discover stories.** Follow RSS/Atom, RSSHub, Reddit, GitHub, and web sources in Hotspot Radar. For a breaking story, start with links you already have.
+- **Check the evidence.** Review source links, confirmed facts, open questions, and recommendations before choosing a format. You decide which topics to pursue.
+- **Edit and deliver.** Review drafts, refine individual cards, or copy an approved [short post](./docs/workflows/micro-post.md). You publish the post yourself. Jianzi does not sign in to Toutiao or publish on your behalf.
+- **Revisit your work.** Inspect saved files, versions, and task logs. Use WeChat performance data to inform future topics.
 
-### Let AI help with judgment while you keep editorial control
-
-Labels, events, fact cards, audience relevance, and candidate topics are kept as separate steps. You can see why a topic was selected, what it is based on, and where to change direction.
-
-### Go from topic to deliverable
-
-Writing, review, SEO, WeChat HTML, covers, charts, and paged social cards live in the same workspace. Outputs, versions, and failed stages remain inspectable.
-
-### Work like a desktop app
-
-The Windows app provides a native window, menus, shortcuts, a first-run guide, and a selectable runtime data directory. Your workspace stays local by default; large external dependencies such as RSSHub are enabled when needed.
-
-## Spend less time copying, keep more of the editorial trail
-
-ChatGPT and other model tools can still be part of your workflow. 见字 connects the sources, editorial decisions, writing, and delivery steps:
-
-| Typical workflow | 见字 |
-|---|---|
-| Copy signals and sources between websites | Keep sources, events, facts, and topics together |
-| Rely on chat history to remember decisions | Preserve editorial reasoning by stage |
-| Find separate tools for formatting and visuals | Keep HTML, covers, and social cards in one cabinet |
-| Start over when something fails | Trace runs, versions, and failure stages |
+Daily Brief also lets you select radar events directly and create a digest article or a set of visual cards.
 
 ## Start in five minutes
 
-1. Download the latest Windows installer from [GitHub Releases](https://github.com/shiker1996/wechat-editroom/releases/latest).
+1. Download the latest Windows installer from [GitHub Releases](https://github.com/shiker1996/jianzi-editroom/releases/latest).
 2. Install and launch 见字, then choose a workspace and follow the in-app setup.
 3. Add an RSS/Atom source and test the connection.
-4. Create today’s batch and collect items for review.
-5. Draft an article, then format it or create social cards when ready.
+4. Open Hotspot Radar to review recommended events. Select events or topics to create a creative record.
+5. In **Topic Overview**, choose Articles, Social Cards, or Short Posts. Open a candidate to start editing. To return to a short draft, choose **Short Posts → Short Post Editor** in the sidebar.
 
-The Windows desktop app does not require a separate Node.js installation. You can start with an RSS/Atom source and add RSSHub, Chrome, and other optional tools later. If you use Codex, WorkBuddy, or DeepSeek Harness, follow the [Agent setup guide](./docs/agent-usage-guide.md); these workflows use the model in your current agent session, so you do not need to configure a separate 见字 model.
+The Windows desktop app does not require a separate Node.js installation. You can start with an RSS/Atom source and add RSSHub, Chrome, and other optional tools later. If you use Codex, WorkBuddy, or DeepSeek Harness, follow the [Agent setup guide](./docs/agent-usage-guide.md); research, writing, typesetting, covers, and social cards use the model in your current agent session, but **hotspot radar background analysis, radar topic breakdown, and daily brief generation require the workbench model**, which you configure and test under Runtime & Configuration in the workbench.
 
 > The desktop installer currently targets Windows 10/11 x64. macOS and Linux can run the source workflow experimentally, but desktop installers are not published yet.
 
@@ -80,22 +60,26 @@ The Windows desktop app does not require a separate Node.js installation. You ca
 
 见字 can run on its own or serve as a local content workbench for an external agent. Through [MCP and project Skills](./docs/agent-usage-guide.md), compatible local MCP clients such as Codex, WorkBuddy, DeepSeek Harness, and Kimi can read the account profile and sources, start collection, inspect research results, and submit formatted articles, covers, and social cards for storage and validation.
 
-The external agent uses its current session model for analysis and generation. 见字 stores article documents; its optional local article audit only reports structure, length, and title-risk reminders, and does not replace fact-checking or editorial review. Typeset, cover, and social-card submissions run their corresponding structure/content checks; social cards also support browser visual audits, screenshots, and archiving. This workflow does not require a separate 见字 model configuration. Codex and WorkBuddy have project-level install commands; DeepSeek Harness, Kimi, and other MCP clients can connect through the local `stdio` server and load the project Skills using their own client settings.
+An external agent can save a short post draft. The short post review tool uses the model configured in Jianzi.
+
+The external agent uses its current session model for research, writing, and generation. 见字 stores article documents; its optional local article audit only reports structure, length, and title-risk reminders, and does not replace fact-checking or editorial review. Typeset, cover, and social-card submissions run their corresponding structure/content checks; social cards also support browser visual audits, screenshots, and archiving. Codex and WorkBuddy have project-level install commands; DeepSeek Harness, Kimi, and other MCP clients can connect through the local `stdio` server and load the project Skills using their own client settings.
+
+**Hotspot radar requires the workbench model**: background tagging, event cards, event relationships and value analysis, radar topic breakdown, and daily brief generation all use the workbench model. Writing with an external agent still uses its current session model; no session credentials are written into the workbench. After installation, check `modelReadiness.hotspotRadar.ready` from `jianzi_settings_summary` or `jianzi_doctor`; when it is false, add a provider and model, enter the API key yourself, test the connection, and set it as default under First-run → Connect model or Settings → Runtime & Configuration. Without it, the radar analysis queue reports “模型服务尚未就绪” and produces no event cards or recommendations; external-agent writing on existing material still works.
 
 1. Install and start 见字. Keep the workbench and agent client on the same computer.
 2. From the project root, run `npm run jianzi -- install --agent codex` or `--agent workbuddy`. For other MCP clients, add `scripts/agent-integration/mcp-server.mjs` as a local `stdio` server using the Node.js runtime for this project.
-3. Load the project Skills from `agent-integrations/skills/`, refresh the MCP connection, and call `jianzi_doctor` to verify connectivity.
-4. Follow the [agent setup and usage guide](./docs/agent-usage-guide.md) to configure the account profile and sources, then run the content workflow.
+3. Load the project Skills from `agent-integrations/skills/`, refresh the MCP connection, and call `jianzi_doctor` to verify connectivity and `modelReadiness.hotspotRadar`.
+4. To use hotspot radar, configure and test the workbench model as guided by the agent (it prompts when `ready=false`); then configure the account profile, sources, and content workflow with the agent.
 
-To use built-in AI from the 见字 interface, configure a model under Runtime & Configuration. This is independent from external agent access.
+To use built-in AI from the 见字 interface, or to use hotspot radar / daily brief generation, configure and test the model under Runtime & Configuration. External-agent writing keeps using the current session model; no session credentials are written into the workbench.
 
 ## See it before installing
 
-Open the [online tutorial and read-only tour](https://wechat-newsroom-guide.vercel.app/) to see the dashboard, topic pools, article editor, and social-card workspace first.
+Open the [visual beginner tutorial](https://wechat-newsroom-guide.vercel.app/) to walk through installation, configuration, creation, and delivery with current interface screenshots before you install.
 
 The tour uses reviewed, de-identified demo data. It does not need a model key and does not connect to your local workspace.
 
-## Local-first, not “completely offline”
+## Local storage and connected services
 
 Workspace data, articles, images, logs, and run records stay on your machine by default. Data is sent to a configured model, search, collection, image, or CDN service only when the corresponding task needs it.
 
@@ -104,7 +88,7 @@ Workspace data, articles, images, logs, and run records stay on your machine by 
 ## Project status
 
 - Windows desktop app: primary release and validation platform.
-- Writing, WeChat formatting, covers, and social-card production: actively evolving.
+- Writing, WeChat formatting, covers, social cards, and short posts are under active development.
 - macOS / Linux: experimental source support; no desktop installers yet.
 
 ## For contributors

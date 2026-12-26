@@ -8,11 +8,14 @@ export function applyWorkbenchSchema(db) {
         batch_date TEXT NOT NULL,
         title TEXT NOT NULL,
         batch_type TEXT NOT NULL DEFAULT 'regular',
+        curation_mode TEXT NOT NULL DEFAULT '',
         requested_tracks TEXT NOT NULL DEFAULT '["article"]',
         status TEXT NOT NULL DEFAULT 'draft',
         lifecycle_status TEXT NOT NULL DEFAULT 'active',
         stage TEXT NOT NULL DEFAULT 'collect',
         note TEXT NOT NULL DEFAULT '',
+        user_creative_intent TEXT NOT NULL DEFAULT '',
+        selection_context TEXT NOT NULL DEFAULT '',
         daily_sequence INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -240,7 +243,7 @@ export function applyWorkbenchSchema(db) {
       CREATE TABLE IF NOT EXISTS candidate_tracks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         candidate_row_id INTEGER NOT NULL,
-        track TEXT NOT NULL CHECK(track IN ('article','social_cards')),
+        track TEXT NOT NULL CHECK(track IN ('article','social_cards','micro_post')),
         status TEXT NOT NULL DEFAULT 'pooled',
         score REAL,
         pool_role TEXT NOT NULL DEFAULT '',

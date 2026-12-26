@@ -295,14 +295,6 @@ function readerEntryComplete(candidate) {
   const topic = candidate?.topic_candidate || {};
   return ['target_reader', 'click_reason', 'title_hook', 'reader_payoff'].every((field) => text(topic[field]));
 }
-function readerEntryAnchorPresent(candidate) {
-  const title = text(candidate?.title).toLocaleLowerCase().replace(/[\s“”‘’'"`·、，。！？：；（）()【】\[\]{}<>《》]/g, '');
-  const anchors = text(candidate?.topic_candidate?.title_hook, 100)
-    .split(/[、，,/|和与及]/).map((value) => value.trim().toLocaleLowerCase()
-      .replace(/[\s“”‘’'"`·、，。！？：；（）()【】\[\]{}<>《》]/g, ''))
-    .filter((value) => value.length >= 2);
-  return anchors.some((anchor) => title.includes(anchor));
-}
 function categoryOfCandidate(candidate) {
   return normalizeEditorialCategory(candidate?.selectionCategory || candidate?.editorialCategory || candidate?.editorial_category);
 }
@@ -373,7 +365,6 @@ export function selectTopicCandidates(candidates = [], { coreLimit = 8, blackLim
     for (const candidate of ranked) {
       if (roleCount >= limit) { noteRejection(candidate, role, 'role_quota_filled'); continue; }
       if (!readerEntryComplete(candidate)) { noteRejection(candidate, role, 'reader_entry_incomplete'); continue; }
-      if (!readerEntryAnchorPresent(candidate)) { noteRejection(candidate, role, 'reader_title_anchor_missing'); continue; }
       if (finite(candidate.topic_candidate?.reader_entry_score, 0) < MIN_READER_ENTRY_SCORE) { noteRejection(candidate, role, 'reader_entry_below_threshold'); continue; }
       if (selectedIds.has(candidate.candidate_id)) { noteRejection(candidate, role, 'already_assigned_to_higher_priority_pool'); continue; }
       if (!canTake(candidate)) { noteRejection(candidate, role, 'event_reuse_limit'); continue; }
@@ -424,7 +415,6 @@ export function topicCandidatesMarkdown({ candidates = [], selection = {}, cover
     const rejectionLabels = {
       role_quota_filled: '该角色名额已满',
       reader_entry_incomplete: '目标读者、点击理由、标题入口或读者回报不完整',
-      reader_title_anchor_missing: '标题没有出现声明的热点主体或话题锚点',
       reader_entry_below_threshold: `读者入口评分低于 ${MIN_READER_ENTRY_SCORE}/20`,
       already_assigned_to_higher_priority_pool: '已分配给优先级更高的候选池',
       event_reuse_limit: '关联事件的候选复用上限已达到',

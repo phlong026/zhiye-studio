@@ -167,6 +167,16 @@
       "riskLevel": "network-read"
     },
     {
+      "id": "hacker-news-collector",
+      "name": "Hacker News",
+      "version": "1.0.0",
+      "kind": "collector",
+      "capabilities": [
+        "cap_collect_hn"
+      ],
+      "riskLevel": "network-read"
+    },
+    {
       "id": "paper-radar-collector",
       "name": "学术论文雷达",
       "version": "1.0.0",
@@ -214,6 +224,16 @@
       "kind": "collector",
       "capabilities": [
         "cap_collect_wechat"
+      ],
+      "riskLevel": "network-read"
+    },
+    {
+      "id": "weibo-hot-collector",
+      "name": "微博热搜博文",
+      "version": "1.0.0",
+      "kind": "collector",
+      "capabilities": [
+        "cap_collect_weibo_hot"
       ],
       "riskLevel": "network-read"
     },
@@ -376,6 +396,18 @@
       "requiredCapabilities": [
         "cap_diagram_mermaid_render"
       ],
+      "optionalCapabilities": []
+    },
+    {
+      "id": "micro-post-writing",
+      "name": "微头条创作",
+      "requiredCapabilities": [],
+      "optionalCapabilities": []
+    },
+    {
+      "id": "morning-brief-storyboard",
+      "name": "每日早报故事板",
+      "requiredCapabilities": [],
       "optionalCapabilities": []
     },
     {

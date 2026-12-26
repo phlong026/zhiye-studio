@@ -2,13 +2,17 @@
 // 页面只配置 fast / balanced / quality 三个模型档位；deterministic 是固定的程序化档位。
 // 流程节点到档位的映射在这里维护，未命中配置时回退到调用方传入的 provider。
 
-export const MODEL_PROFILE_KEYS = Object.freeze(['fast', 'balanced', 'quality', 'deterministic']);
+const MODEL_PROFILE_KEYS = Object.freeze(['fast', 'balanced', 'quality', 'deterministic']);
 
-export const DEFAULT_STAGE_PROFILES = Object.freeze({
+const DEFAULT_STAGE_PROFILES = Object.freeze({
   collection: 'fast',
   'collection.field-enrichment': 'fast',
   'collection.candidate-ranking': 'fast',
   tagging: 'fast',
+  'radar.facts': 'fast',
+  'radar.relations': 'fast',
+  'radar.value': 'fast',
+  'radar.topics': 'balanced',
   'event-card': 'fast',
   research: 'quality',
   'research.brainstorm': 'balanced',
@@ -48,6 +52,10 @@ const PURPOSE_STAGE_RULES = Object.freeze([
   [/^repo-discovery-queries$/, 'collection'],
   [/^(?:repo-interest-filter|repo-discovery-interest-filter)$/, 'collection'],
   [/^hotspot-tagging$/, 'tagging'],
+  [/^radar-facts$/, 'radar.facts'],
+  [/^radar-relations$/, 'radar.relations'],
+  [/^radar-value$/, 'radar.value'],
+  [/^radar-topics$/, 'radar.topics'],
   [/^event-card$/, 'event-card'],
   [/^(discussion-research|breaking-analysis)$/, 'research'],
   [/^event-research-analysis$/, 'graphic-analysis.event'],
@@ -114,12 +122,16 @@ const UI_FIELD_STAGE_MAP = Object.freeze({
   graphicGenerationLayoutRepair: 'graphic-generation.layout-repair',
 });
 
-export const STAGE_MODEL_UI_FIELDS = Object.freeze(Object.entries(UI_FIELD_STAGE_MAP)
+const STAGE_MODEL_UI_FIELDS = Object.freeze(Object.entries(UI_FIELD_STAGE_MAP)
   .map(([field, stage]) => Object.freeze({ field, stage })));
 
 export function stageForPurpose(purpose) {
   const key = String(purpose || '');
   return PURPOSE_STAGE_RULES.find(([pattern]) => pattern.test(key))?.[1] || '';
+}
+
+function isModelDisabledValue(value) {
+  return value === 'deterministic' || value === 'none';
 }
 
 function ancestors(stage) {
@@ -130,9 +142,16 @@ function ancestors(stage) {
 }
 
 function configuredValue(stageModels, stage) {
-  for (const key of ancestors(stage)) {
+  const normalizedStage = String(stage || '').trim();
+  for (const key of ancestors(normalizedStage)) {
     const value = stageModels?.[key];
-    if (typeof value === 'string' && value.trim()) return { key, value: value.trim() };
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const normalizedValue = value.trim();
+    // deterministic / none 只表示这一个确切阶段不调用模型，不向未配置的子阶段继承。
+    // 否则 typeset 的 deterministic 会命中 typeset.design / typeset.html-llm ，
+    // 让选择「继承任务默认模型」的子阶段直接失败，而不是回退到任务模型。
+    if (key !== normalizedStage && isModelDisabledValue(normalizedValue)) continue;
+    return { key, value: normalizedValue };
   }
   return null;
 }
@@ -179,7 +198,7 @@ export function resolveStageModelProvider({ stage = '', purpose = '', stageModel
   const effectiveStage = String(stage || '').trim() || stageForPurpose(purpose);
   const configured = configuredValue(stageModels, effectiveStage);
   if (!configured) return { stage: effectiveStage, provider: fallbackProvider || '', configured: false, disabled: false };
-  if (configured.value === 'deterministic' || configured.value === 'none') {
+  if (isModelDisabledValue(configured.value)) {
     return { stage: effectiveStage, provider: '', configured: true, disabled: true, source: configured.key };
   }
   if (!providers[configured.value]) {

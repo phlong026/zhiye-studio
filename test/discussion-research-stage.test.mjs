@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { screenReaderImpactEvents } from '../server/features/research/application/research/discussion-research-stage.mjs';
 import {
   buildDiscussionResearch,
   buildDiscussionRelationCandidatePairs,
@@ -49,6 +50,42 @@ function baseReport(events) {
     eventHeatRanking: { items: events.map((item) => ({ eventId: item.event_id, rank: item.eventHeatRank, t: item.t, eventValue: item.t, state: 'new_event' })) },
   });
 }
+
+function withMainlines(gateway, mainlines, decisions = null) {
+  const complete = gateway.complete;
+  const expressionDecisions = decisions || [{
+    candidate_id: 'MR-T-001', expression_format: 'event_cards', format_reason: '适合事实图解',
+    value_dimensions: { reader_value: 80, evidence: 80, account_fit: 80, visual_clarity: 80 }, value_reason: '依据充分',
+  }];
+  return { ...gateway, complete: async request => {
+    if (request.stageId === 'discussion-research.mainline') return { content: JSON.stringify({ mainlines }) };
+    if (request.stageId === 'discussion-research.expression_decision') {
+      return { content: JSON.stringify({ decisions: expressionDecisions }) };
+    }
+    return complete(request);
+  } };
+}
+
+test('初筛按账号画像评估生活场景并兼容旧字段', async () => {
+  let request;
+  const gateway = { complete: async (input) => {
+    request = input;
+    return { content: JSON.stringify({ items: [
+      { event_id: 'E1', account_reader_fit: 5, reader_impact: 5, specificity: 4, conflict_signal: 2,
+        reader_scenario: '家长申请补贴', reader_effect: '资格变化', evidence_basis: '补贴通知' },
+      { event_id: 'E2', daily_work_fit: 4, reader_impact: 4, specificity: 3, work_scenario: '开发者部署',
+        reader_effect: '部署成本变化', evidence_basis: '发布说明' },
+    ] }) };
+  } };
+  const result = await screenReaderImpactEvents({ gateway, events: [event('E1', 1), event('E2', 2)],
+    accountContext: '目标读者：有孩子的家长，关注家庭补贴' });
+  assert.match(JSON.stringify(request.messages), /有孩子的家长/);
+  assert.match(JSON.stringify(request.messages), /account_reader_fit/);
+  assert.equal(result.items[0].eligible, true);
+  assert.equal(result.items[0].reader_scenario, '家长申请补贴');
+  assert.equal(result.items[1].account_reader_fit, 4);
+  assert.equal(result.items[1].reader_scenario, '开发者部署');
+});
 
 test('模型研判输出被转换为事件内信号、事件间关系和候选选题', () => {
   const events = [event('E1', 1), event('E2', 2)];
@@ -181,7 +218,7 @@ Let me compile the report now.
 - 结论：当前结果与此前预期存在落差；预期：此前公开方向；观察：当前动作发生变化；落差：承诺与结果不一致；为什么值得讨论：变化会改变参与方的选择；来源：hotspot:1
 
 ### 利益冲突
-- 结论：收益与成本由不同参与方承担；参与方：用户、公司；争议对象：成本分配；差异：用户承担成本而公司获得收益；为什么值得讨论：责任和收益并不对称；来源：hotspot:1
+- 暂无足够依据
 
 ### 可发散方向
 - 方向：需要判断变化是否具有行业代表性；问题：同类主体是否采取相同动作？；基线：行业通常做法；影响：可能改变用户选择；来源：hotspot:1
@@ -222,6 +259,7 @@ Let me compile the report now.
   assert.ok(result.reports.every((report) => !report.report_markdown.includes('Let me search')));
   assert.ok(result.reportMaterials.every((material) => material.report_markdown.startsWith('# 事件研判报告')));
   assert.ok(result.internalResearch.every((item) => item.status === 'model_reported'));
+  assert.ok(result.internalResearch.every((item) => item.interest_conflicts.length === 0));
   assert.ok(result.relations.length >= 1);
   assert.equal(result.verifiedResearchMaterials.some((item) => item.material_type === 'discussion_report'), true);
 });
@@ -420,7 +458,7 @@ test('阶段3不要求关系型选题配额，关系来源仅在模型提供素�
     },
   };
   const result = await generateDiscussionResearchTopics({
-    gateway, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    gateway: withMainlines(gateway, [{ event_ids: ['E1'], claim: '内部反常', evidence_basis: '事件事实' }]), events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
     internalResearch: [{ event_id: 'E1', anomalies: [{ signal_id: 'E1:anomaly:1', kind: 'anomaly', status: 'supported', statement: '内部反常' }] }],
     relations: [{ relation_id: 'MR-001', relation_kind: 'comparison', status: 'model_reported', event_ids: ['E1', 'E2'], relationship_statement: '两个事件采用了不同策略', differences: ['策略不同'], evidence_source_ids: ['hotspot:1', 'hotspot:2'] }],
     verifiedResearchMaterials: [
@@ -461,7 +499,8 @@ test('阶段3记录聚合候选与未覆盖事件，不强行生成低质量选�
     }) }),
   };
   const result = await generateDiscussionResearchTopics({
-    gateway, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    gateway: withMainlines(gateway, [{ event_ids: ['E1','E2'], relation_ids: ['R1'], claim: '共同变化', evidence_basis: '两件事实' }]), events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    relations: [{ relation_id: 'R1', event_ids: ['E1','E2'] }],
     researchReports: events.map((item) => ({ event_id: item.event_id, report_markdown: `报告 ${item.event_id}` })),
   });
   assert.deepEqual(result.coverage, [
@@ -469,6 +508,211 @@ test('阶段3记录聚合候选与未覆盖事件，不强行生成低质量选�
     { event_id: 'E2', title: '事件 E2', status: 'covered', candidate_ids: ['MR-T-001'], candidate_indexes: [1], reported_candidate_indexes: [1], coverage_consistent: true, reason: '' },
     { event_id: 'E3', title: '事件 E3', status: 'uncovered', candidate_ids: [], candidate_indexes: [], reported_candidate_indexes: [], coverage_consistent: true, reason: '研判信号不足以形成独立文章角度' },
   ]);
+});
+
+test('主线两层隔离：多事件主线关系失效不连带丢弃单事件候选', async () => {
+  const events = [event('E1', 1), event('E2', 2), event('E3', 3)];
+  const base = buildDiscussionResearch({
+    events, topK: 3,
+    eventHeatRanking: { items: events.map((item) => ({ eventId: item.event_id, rank: item.eventHeatRank, t: item.t, eventValue: item.t, state: 'new_event' })) },
+  });
+  const date = new Date().toISOString().slice(0, 10);
+  const candidate = (eventId, hotspotId, title) => ({
+    candidate_title: title, event_ids: [eventId], mainline_id: '',
+    core_question: '这个事件发生了什么具体变化？', angle: '从事件本身的事实变化切入', thesis_seed: '具体变化值得解释',
+    timeliness_status: 'current', freshness_date: date, freshness_basis: '事件卡记录近期触发事实',
+    freshness_source_ids: [`hotspot:${hotspotId}`], answerability_status: 'answerable', answerability_basis: '事件事实可回答问题',
+  });
+  let mainlineMessages = '';
+  const gateway = {
+    config: { providers: { fake: { maxOutputTokens: 20000 } } },
+    complete: async (request) => {
+      if (request.stageId === 'discussion-research.mainline') {
+        mainlineMessages = JSON.stringify(request.messages);
+        return { content: JSON.stringify({
+          single_event_mainlines: [{ event_ids: ['E2'], relation_ids: [], claim: 'E2 单事件主线', evidence_basis: 'E2 事件事实' }],
+          multi_event_mainlines: [{ event_ids: ['E1', 'E2'], relation_ids: ['MR-ONLY-E1'], claim: '错误组合主线', evidence_basis: '把 E2 并入 E1' }],
+        }) };
+      }
+      if (request.stageId === 'discussion-research.topic_generation') {
+        return { content: JSON.stringify({
+          topic_candidates: [
+            { ...candidate('E1', 1, 'E1 的事件变化'), mainline_id: '' },
+            { ...candidate('E2', 2, 'E2 的事件变化'), mainline_id: 'ML-999' },
+          ],
+          event_coverage: [
+            { event_id: 'E1', status: 'covered', candidate_indexes: [1] },
+            { event_id: 'E2', status: 'covered', candidate_indexes: [2] },
+            { event_id: 'E3', status: 'uncovered', candidate_indexes: [], reason: '没有可回答的新角度' },
+          ],
+        }) };
+      }
+      if (request.stageId === 'discussion-research.expression_decision') {
+        return { content: JSON.stringify({ decisions: [
+          { candidate_id: 'MR-T-001', expression_format: 'article', format_reason: '适合文章' },
+          { candidate_id: 'MR-T-002', expression_format: 'article', format_reason: '适合文章' },
+        ] }) };
+      }
+      throw new Error(`unexpected stage ${request.stageId}`);
+    },
+  };
+  const result = await generateDiscussionResearchTopics({
+    gateway, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    relations: [{ relation_id: 'MR-ONLY-E1', relation_kind: 'trend', status: 'model_reported', event_ids: ['E1'], relationship_statement: '只覆盖 E1' }],
+    researchReports: events.map((item) => ({ event_id: item.event_id, report_markdown: `报告 ${item.event_id}` })),
+  });
+  assert.match(mainlineMessages, /single_event_mainlines/);
+  assert.match(mainlineMessages, /multi_event_mainlines/);
+  const mainlines = result.topicInput.mainlines;
+  assert.equal(mainlines.filter((line) => line.kind === 'multi_event').length, 0);
+  const singles = new Map(mainlines.filter((line) => line.kind === 'single_event').map((line) => [line.event_ids[0], line]));
+  assert.equal(singles.size, 3);
+  assert.equal(singles.get('E2').origin, 'model');
+  assert.equal(singles.get('E1').origin, 'event_baseline');
+  assert.equal(singles.get('E3').origin, 'event_baseline');
+  assert.equal(singles.get('E1').claim, '事件卡结论 E1');
+  assert.match(singles.get('E1').evidence_basis, /已确认事实 E1/);
+  assert.equal(result.topics.length, 2);
+  const lineById = new Map(mainlines.map((line) => [line.mainline_id, line]));
+  for (const topic of result.topics) {
+    const line = lineById.get(topic.mainline_id);
+    assert.equal(line.kind, 'single_event');
+    assert.deepEqual(line.event_ids, topic.event_ids);
+    assert.deepEqual(topic.mainline_event_ids, topic.event_ids);
+  }
+});
+
+test('阶段3允许跨事件主线的子集角度，覆盖补生成保留主线并校验批注引用', async () => {
+  const events = [event('E1', 1), event('E2', 2)];
+  const base = baseReport(events);
+  const date = new Date().toISOString().slice(0, 10);
+  const topic = (eventId, hotspotId, title) => ({
+    candidate_title: title, event_ids: [eventId], mainline_id: 'ML-001',
+    core_question: '两个事件共同的变化是什么？', angle: '从共同变化切入', thesis_seed: '共同变化值得讨论',
+    timeliness_status: 'current', freshness_date: date, freshness_basis: '事件卡记录近期触发事实',
+    freshness_source_ids: [`hotspot:${hotspotId}`], answerability_status: 'answerable', answerability_basis: '事件事实可回答问题',
+    intent_comment_ids: ['RADAR-E1', 'RADAR-E2', 'MISSING'],
+  });
+  let topicCalls = 0;
+  let repairMessages = null;
+  let expressionMessages = null;
+  const gateway = {
+    config: { providers: { fake: { maxOutputTokens: 20000 } } },
+    complete: async (request) => {
+      if (request.stageId === 'discussion-research.mainline') {
+        return { content: JSON.stringify({ mainlines: [{
+          event_ids: ['E1', 'E2'], relation_ids: ['MR-001'], claim: '共同变化', evidence_basis: '两件事实',
+        }] }) };
+      }
+      if (request.stageId === 'discussion-research.topic_generation') {
+        topicCalls += 1;
+        if (topicCalls === 2) repairMessages = request.messages;
+        return { content: JSON.stringify({
+          topic_candidates: [topicCalls === 1
+            ? topic('E1', 1, '单看 E1 的成本变化')
+            : topic('E2', 2, '单看 E2 的权限变化')],
+          event_coverage: topicCalls === 1
+            ? [{ event_id: 'E1', status: 'covered', candidate_indexes: [1] }, { event_id: 'E2', status: 'unreported' }]
+            : [{ event_id: 'E2', status: 'covered', candidate_indexes: [1] }],
+        }) };
+      }
+      if (request.stageId === 'discussion-research.expression_decision') {
+        expressionMessages = request.messages;
+        return { content: JSON.stringify({ decisions: [
+          { candidate_id: 'MR-T-001', expression_format: 'article', format_reason: '适合解释共同变化' },
+          { candidate_id: 'MR-T-002', expression_format: 'article', format_reason: '适合解释事件变化' },
+        ] }) };
+      }
+      throw new Error(`unexpected stage ${request.stageId}`);
+    },
+  };
+  const store = { getBatch: () => ({ curation_mode: 'regular', user_creative_intent: '', selection_context: '', note: '',
+    hotspots: [
+      { id: 1, title: '事件 E1', raw_json: JSON.stringify({ radarEventId: 'RADAR-E1', radarEventTitle: '事件 E1', radarCreativeNote: '关注 E1 成本' }) },
+      { id: 2, title: '事件 E2', raw_json: JSON.stringify({ radarEventId: 'RADAR-E2', radarEventTitle: '事件 E2', radarCreativeNote: '关注 E2 权限' }) },
+    ] }) };
+  const result = await generateDiscussionResearchTopics({
+    gateway, store, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    relations: [{ relation_id: 'MR-001', relation_kind: 'comparison', status: 'model_reported', event_ids: ['E1', 'E2'],
+      relationship_statement: '两个事件是同一变化的不同侧面', differences: ['成本与权限不同'], evidence_source_ids: ['hotspot:1', 'hotspot:2'] }],
+    researchReports: events.map((item) => ({ event_id: item.event_id, report_markdown: `报告 ${item.event_id}` })),
+  });
+  assert.equal(topicCalls, 2);
+  assert.equal(result.audit.coverage_repair_attempted, true);
+  assert.equal(result.topics.length, 2);
+  assert.deepEqual(result.topics.map((item) => item.mainline_id), ['ML-001', 'ML-001']);
+  assert.deepEqual(result.topics[0].mainline_event_ids, ['E1', 'E2']);
+  assert.deepEqual(result.topics[0].intent_comment_ids, ['RADAR-E1']);
+  assert.deepEqual(result.topics[0].rejected_intent_comment_ids, ['RADAR-E2', 'MISSING']);
+  assert.deepEqual(result.topics[1].intent_comment_ids, ['RADAR-E2']);
+  assert.deepEqual(result.topics[1].rejected_intent_comment_ids, ['RADAR-E1', 'MISSING']);
+  assert.equal(result.expression_decisions.length, 2);
+  assert.match(JSON.stringify(expressionMessages), /angle_candidates/);
+  assert.match(JSON.stringify(expressionMessages), /MR-T-002/);
+  assert.deepEqual(result.topics.map((item) => item.expression_format), ['article', 'article']);
+  assert.deepEqual(result.topics.map((item) => item.expression_decision_status), ['decided', 'decided']);
+  assert.match(JSON.stringify(repairMessages), /ML-001/);
+  assert.equal(result.coverage.find((item) => item.event_id === 'E2').status, 'covered');
+});
+
+test('表达形式决策缺少图文分项时带反馈重试，修复后才记为 decided', async () => {
+  const events = [event('E1', 1)];
+  const base = baseReport(events);
+  const date = new Date().toISOString().slice(0, 10);
+  const dims = { reader_value: 80, evidence: 70, account_fit: 85, visual_clarity: 90 };
+  let expressionCalls = 0;
+  let retryRequest = null;
+  const progress = [];
+  const gateway = {
+    config: { providers: { fake: { maxOutputTokens: 20000 } } },
+    complete: async (request) => {
+      if (request.stageId === 'discussion-research.mainline') {
+        return { content: JSON.stringify({ mainlines: [{
+          event_ids: ['E1'], claim: '事实主线', evidence_basis: '事件卡事实',
+        }] }) };
+      }
+      if (request.stageId === 'discussion-research.topic_generation') {
+        return { content: JSON.stringify({
+          topic_candidates: [{
+            candidate_title: '事件中的具体变化', event_ids: ['E1'], core_question: '发生了什么？',
+            angle: '从变化切入', thesis_seed: '变化值得讨论', timeliness_status: 'current',
+            freshness_date: date, freshness_basis: '事件卡事实', freshness_source_ids: ['hotspot:1'],
+            answerability_status: 'answerable', answerability_basis: '事件事实可回答问题',
+          }],
+          event_coverage: [{ event_id: 'E1', status: 'covered', candidate_indexes: [1] }],
+        }) };
+      }
+      if (request.stageId === 'discussion-research.expression_decision') {
+        expressionCalls += 1;
+        if (expressionCalls === 1) return { content: JSON.stringify({ decisions: [{
+          candidate_id: 'MR-T-001', expression_format: 'event_cards', format_reason: '适合事实图解',
+          value_dimensions: {}, value_reason: '依据明确',
+        }] }) };
+        retryRequest = request;
+        return { content: JSON.stringify({ decisions: [{
+          candidate_id: 'MR-T-001', expression_format: 'event_cards', format_reason: '适合事实图解',
+          value_dimensions: dims, value_reason: '依据明确',
+        }] }) };
+      }
+      throw new Error(`unexpected stage ${request.stageId}`);
+    },
+  };
+  const store = { getBatch: () => ({ curation_mode: 'regular', user_creative_intent: '', selection_context: '', note: '',
+    hotspots: [{ id: 1, title: '事件 E1', raw_json: JSON.stringify({ radarEventId: 'RADAR-E1', radarEventTitle: '事件 E1' }) }] }) };
+  const result = await generateDiscussionResearchTopics({
+    gateway, store, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    researchReports: [{ event_id: 'E1', report_markdown: '报告' }],
+    onProgress: (message) => progress.push(message),
+  });
+  assert.equal(expressionCalls, 2);
+  assert.match(JSON.stringify(retryRequest.messages), /value_dimensions/);
+  assert.match(JSON.stringify(retryRequest.messages), /缺少 reader_value、evidence、account_fit、visual_clarity/);
+  assert.ok(progress.some((message) => /第4阶段输出不符合要求，正在重试/.test(message)));
+  assert.equal(result.expression_decisions.length, 1);
+  assert.deepEqual(result.expression_decisions[0].value_dimensions, dims);
+  assert.equal(result.topics[0].expression_decision_status, 'decided');
+  assert.deepEqual(result.expression_decision_audit.rejected, []);
+  assert.equal(result.expression_decision_audit.status, 'complete');
 });
 
 test('阶段3兼容研判报告来源别名，并从关系素材继承来源与关系 ID', async () => {
@@ -486,7 +730,7 @@ test('阶段3兼容研判报告来源别名，并从关系素材继承来源与�
     }] }) }),
   };
   const result = await generateDiscussionResearchTopics({
-    gateway, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    gateway: withMainlines(gateway, [{ event_ids: ['E1','E2'], relation_ids: ['MR-001'], claim: '策略差异', evidence_basis: '关系材料' }]), events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
     internalResearch: events.map((item) => ({ event_id: item.event_id, anomalies: [] })),
     relations: [{ relation_id: 'MR-001', relation_kind: 'comparison', status: 'model_reported', event_ids: ['E1', 'E2'], evidence_source_ids: ['native:report-E1:S1'] }],
     verifiedResearchMaterials: [{
@@ -516,7 +760,7 @@ test('阶段3接受 B 阶段模型联网返回的引用来源', async () => {
     }] }) }),
   };
   const result = await generateDiscussionResearchTopics({
-    gateway, events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
+    gateway: withMainlines(gateway, [{ event_ids: ['E1'], claim: '基线落差', evidence_basis: '联网来源' }]), events, baseReport: base, provider: 'fake', workspaceRoot: process.cwd(),
     internalResearch: [{ event_id: 'E1', anomalies: [{ signal_id: 'E1:anomaly:1', kind: 'anomaly', status: 'supported', statement: '事件存在基线落差' }] }],
     verifiedResearchMaterials: [{
       material_id: 'RM-internal_anomaly-E1:anomaly:1', material_type: 'internal_anomaly', status: 'needs_review',

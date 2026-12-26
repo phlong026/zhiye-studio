@@ -52,6 +52,20 @@
     "rssFallbackMinChars": 200,
     "githubMinChars": 200
   },
+  "radarEnrich": {
+    "perEventFetchLimit": 0,
+    "dailyFetchLimit": 0,
+    "failureCooldownMs": 3600000,
+    "maxContentChars": 30000,
+    "maxBulkEvents": 9,
+    "maxConcurrentEvents": 3
+  },
+  "radarEvidence": {
+    "enabled": true,
+    "autoEventLimit": 12,
+    "perEventFetchLimit": 2,
+    "maxConcurrentEvents": 2
+  },
   "aiJobs": { "maxConcurrent": 2 },
   "conversationAgent": {
     "maxModelSteps": 6,
@@ -59,7 +73,7 @@
     "maxParallelToolCalls": 3,
     "maxToolResultChars": 12000,
     "maxTotalToolResultChars": 64000,
-    "timeoutMs": 180000
+    "timeoutMs": 600000
   },
   "articleLength": {
     "targetVisibleChars": 1600,

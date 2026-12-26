@@ -17,13 +17,14 @@ import { ensureStarted } from './plugins/rsshub/collector.mjs';
 import { ModelGateway } from './server/platform/llm/gateway.mjs';
 import { draftArticle } from './server/features/research/llm/tasks.mjs';
 import { AiJobManager } from './server/platform/jobs/ai-job-manager.mjs';
+import { jobFailureContext } from './server/platform/jobs/job-failure-context.mjs';
 import { BATCH_LEVEL_AI_JOB_TYPES, createAiJobHandlers } from './server/features/batches/index.mjs';
 import { createCandidateSelectionService, recordResearchFailure } from './server/features/research/index.mjs';
 import { fetchCandidateSource } from './server/platform/integrations/source-fetcher.mjs';
 import { getImageWorkspace, saveImageMetadata, saveLocalImage, uploadImageToCdn,
   planImagePlaceholders, imageManifestFile } from './server/features/articles/index.mjs';
 import { inspectRepositoryViaRegistry as inspectRepository, repositoryFactMarkdown } from './server/platform/integrations/repository-inspector.mjs';
-import { createSocialTemplateMetricsRepository, evaluateCardGate, evaluateEventCardGate, evaluateCustomCardGate, eventGroupsForCandidate, resolveEventAnalysis } from './server/features/social-cards/index.mjs';
+import { candidateRepositoryUrl, createSocialTemplateMetricsRepository, evaluateCardGate, evaluateEventCardGate, evaluateCustomCardGate, eventGroupsForCandidate, resolveEventAnalysis } from './server/features/social-cards/index.mjs';
 import { loadSkillBundle, setSkillConfigurationResolver } from './server/platform/llm/skill-runtime.mjs';
 import { createZip } from './server/platform/artifacts/zip-bundle.mjs';
 import { batchArticlesDir, batchTopicsDir, candidateArticleDir, candidateSocialCardDir } from './server/platform/core/workspace-paths.mjs';
@@ -34,6 +35,7 @@ import { handleContentRoutes } from './server/platform/http/routes/content-route
 import { handleContentFeedbackRoutes } from './server/platform/http/routes/content-feedback-routes.mjs';
 import { handleMaterialRoutes } from './server/platform/http/routes/material-routes.mjs';
 import { handleModelRoutes } from './server/platform/http/routes/model-routes.mjs';
+import { Radar, radarCollector } from './server/features/collection/application/radar.mjs';
 import { handleSystemRoutes } from './server/platform/http/routes/system-routes.mjs';
 import { handleMediaRoutes } from './server/platform/http/routes/media-routes.mjs';
 import { handleArticleRoutes } from './server/platform/http/routes/article-routes.mjs';
@@ -48,6 +50,7 @@ import { modelConnectionManifest, modelProviderModelManifest } from './server/pl
 import { syncModelProvidersToDatabase } from './server/platform/integrations/model-provider-settings.mjs';
 import { seedDemoData } from './server/platform/demo/seed.mjs';
 import { seedInitialCollectionSources } from './server/features/collection/index.mjs';
+import { initializeGithubInterestSource } from './server/features/collection/application/initial-source-seed.mjs';
 import { createLocalSecurity } from './server/platform/http/local-security.mjs';
 import { APP_VERSION } from './server/platform/version.mjs';
 import { acquireInstanceLock } from './server/platform/core/instance-lock.mjs';
@@ -111,6 +114,7 @@ const store = new Store(path.join(dataRoot, demoProduction ? 'demo-production.db
   materialServiceFactory: ({ repository }) => createMaterialService({ repository }),
 });
 const initialSourceSeed = seedInitialCollectionSources(store);
+initializeGithubInterestSource(store);
 if (initialSourceSeed.seeded) console.log(`首次启动：已写入 ${initialSourceSeed.count} 个参考采集源（默认暂停）`);
 // 模型提供商以数据库为唯一持久化来源；首次启动时从旧 config.local.json/.env 迁移。
 syncModelProvidersToDatabase({root:runtimePaths.configRoot,config,repository:store.repositories.extensionSettings,cleanupLegacy:!demo});
@@ -149,6 +153,7 @@ const models = new ModelGateway(config, store,(id,provider)=>{
 });
 const aiJobs = new AiJobManager(store, models, config, {
   batchLevelTypes: BATCH_LEVEL_AI_JOB_TYPES,
+  failureContext: (job) => jobFailureContext({ store, job, config }),
   handlers: createAiJobHandlers({ store, gateway: models, config, log: (job, message) => aiJobs.log(job, message), onThinking: (job, delta) => aiJobs.recordThinking(job, delta) }),
   onFailure: ({ job, error }) => {
     if (job.type === 'research' || (job.type === 'auto' && job.phase === 'research')) recordResearchFailure({ store, job, error });
@@ -314,11 +319,6 @@ function socialCardWorkdir(batch, candidate) {
 
 function socialCardFiles(batch,candidate){const dir=socialCardWorkdir(batch,candidate);const names=['fact-sheet.md','repository-fact-sheet.json','card-plan.json','copy.txt','my-design.html','ai-beautified.html','layout-report.json','delivery-report.json','ai-beautify-report.json','social-card-skill-manifest.json','social-card-stage-executions.json'];const files=names.filter((name)=>fs.existsSync(path.join(dir,name))).map((name)=>({name,path:path.join(dir,name)}));for(const [folder,prefix] of [['output','output/'],['ai-beautified-output','ai-beautified-output/']]){const output=path.join(dir,folder);if(fs.existsSync(output))for(const name of fs.readdirSync(output).filter((name)=>name.toLowerCase().endsWith('.png')).sort())files.push({name:`${prefix}${name}`,path:path.join(output,name)});}return {dir,files};}
 
-function candidateRepositoryUrl(candidate) {
-  if (/^https:\/\/github\.com\//i.test(candidate.url||'')) return candidate.url;
-  return (candidate.hotspots||[]).find((item)=>/^https:\/\/github\.com\//i.test(item.url||''))?.url||'';
-}
-
 function socialContentType(candidate) {
   const materialType = String(candidate?.material_type || '').trim();
   const mode=candidate?.tracks?.find((item)=>item.track==='social_cards')?.output_mode||'';
@@ -463,7 +463,7 @@ async function api(request, response, url) {
   if (await handleMaterialRoutes({ request, response, pathname, searchParams, store, json, body, root })) return;
   if (await handleContentFeedbackRoutes({ request, response, pathname, searchParams, store, artifactRoots, json, body, root, models })) return;
   if (await handleContentRoutes({ request, response, pathname, searchParams, store, artifactRoots, mime, json, body, root, models })) return;
-  if (await handleSystemRoutes({ request, response, pathname, searchParams, root, resourceRoot: runtimePaths.appRoot, config, store, batchWorkdir, json, body, aiJobs,
+  if (await handleSystemRoutes({ radar, request, response, pathname, searchParams, root, resourceRoot: runtimePaths.appRoot, config, store, batchWorkdir, json, body, aiJobs,
     binaryBody, createWorkbenchBackup, models, candidateEventGroups })) return;
   const mediaResult = await handleMediaRoutes({ request, response, pathname, searchParams, store, config, json, body, path, fs, os, mime, root, execFileAsync, isInsideRoots, getImageWorkspace, getCdnUploadConfiguration, batchArticlesDir, saveLocalImage, uploadImageToCdn, articleWorkdir, models, planImagePlaceholders, writeUtf8, saveImageMetadata, imageManifestFile, aiJobs, planArticleVisuals, analyzeVisualComplexity });
   if (mediaResult !== false) return mediaResult;
@@ -473,13 +473,13 @@ async function api(request, response, url) {
    if (socialCardResult !== false) return socialCardResult;
    const routeHelpers = createRouteHelpers({ store, config, batchWorkdir });
    const batchResult = await handleBatchRoutes({ request, response, pathname, searchParams, root, store, jobs, body, json,
-     batchWorkdir, decorateBatch: routeHelpers.decorateBatch, batchMaxAgeHours: routeHelpers.batchMaxAgeHours, config });
+     batchWorkdir, decorateBatch: routeHelpers.decorateBatch, batchMaxAgeHours: routeHelpers.batchMaxAgeHours, config, radar });
    if (batchResult !== false) return batchResult;
    const candidateResult = await handleCandidateRoutes({ request, response, pathname, searchParams, root, config, store, body, json, models, aiJobs, localSecurity,
      batchWorkdir, articleWorkdir, socialCardWorkdir, writeUtf8, candidateRepositoryUrl, candidateEventGroups: routeHelpers.candidateEventGroups,
      attachEventConclusions: routeHelpers.attachEventConclusions, evaluateCustomCardGate });
    if (candidateResult !== false) return candidateResult;
-   const taskResult = await handleTaskRoutes({ request, response, pathname, searchParams, store, body, json, aiJobs, jobs, models, root, config,
+   const taskResult = await handleTaskRoutes({ request, response, pathname, searchParams, store, body, json, aiJobs, jobs, models, root, config, radar,
      batchWorkdir, batchMaxAgeHours: routeHelpers.batchMaxAgeHours });
    if (taskResult !== false) return taskResult;
    return false;
@@ -512,6 +512,7 @@ const server = http.createServer(async (request, response) => {
     }
   } catch (error) {
     if(response.headersSent){if(!response.writableEnded)response.end();}
+    else if(error?.code==='ADMIN_CONFIRMATION_REQUIRED')json(response, 403, { code: error.code, error: error.message });
     else { console.error(error); json(response, 500, { code: 'INTERNAL_ERROR', error: '服务器处理请求失败' }); }
   }
 });
@@ -535,7 +536,11 @@ server.on('error', async (error) => {
   process.exitCode = 1;
 });
 
+const radar = new Radar(store, radarCollector(root,config,extensionConfigurationService),
+  () => [...jobs.jobs.values()].some(job => job.status === 'running'), { root, config, models });
+let radarTimer;
 server.listen(config.port, '127.0.0.1', () => {
+  if (!demo) radarTimer = radar.start();
   console.log(`公众号工作台已启动：http://127.0.0.1:${config.port}`);
   if (demoProduction) console.log('生产数据预览：已复制 workbench.db 到独立快照 data/demo-production.db，HTTP 接口为只读。');
   else if (demo) console.log('演示模式：使用独立演示库 data/demo.db，无模型服务商也可浏览各视图。');
@@ -545,6 +550,8 @@ let shuttingDown=false;
 function shutdown(signal){
   if(shuttingDown)return;shuttingDown=true;
   console.log(`收到 ${signal}，正在安全关闭工作台`);
+  clearInterval(radarTimer);
+  radar.stop();
   server.close(()=>{try{store.close();}finally{instanceLock.release();process.exit(0);}});
   setTimeout(()=>process.exit(1),10_000).unref();
 }

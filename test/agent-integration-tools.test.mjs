@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { executeJianziTool, findJianziTool } from '../scripts/agent-integration/tools.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import { executeJianziTool as executeTool, findJianziTool } from '../scripts/agent-integration/tools.mjs';
 import { APP_VERSION } from '../server/platform/version.mjs';
+
+const executeJianziTool = (client, name, input) => executeTool(client, name, input, {
+  projectRoot: path.join(os.tmpdir(), `jianzi-tool-test-uninstalled-${process.pid}`),
+});
 
 function clientStub() {
   const calls = [];
@@ -40,4 +46,18 @@ test('candidate source fetch is exposed as a scoped MCP tool and calls the exist
     method: 'POST', path: '/api/candidates/12/source',
     body: { hotspotId: 7, eventId: undefined, force: true },
   });
+});
+
+test('外部 Agent 能按 micro_post 查询贴文候选', async () => {
+  assert.ok(findJianziTool('jianzi_batch_candidates').inputSchema.properties.track.enum.includes('micro_post'));
+  const client = clientStub();
+  const get = client.get;
+  const paths = [];
+  client.get = async url => {
+    if (url.includes('/health')) return get(url);
+    paths.push(url);
+    return [];
+  };
+  await executeJianziTool(client, 'jianzi_batch_candidates', {batchId:'demo',track:'micro_post'});
+  assert.ok(paths.includes('/api/batches/demo/candidates?track=micro_post&kind=all'));
 });

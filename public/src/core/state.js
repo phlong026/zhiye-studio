@@ -9,4 +9,7 @@ export const state = {
   // 素材入箱 → 自定义图文的临时选择（可携带已确认简报）。
   pendingCustomSocialMaterials: [],
   pendingCustomSocialBriefId: null,
+  // 当前文章选题（即文章候选 ID），编辑室 / 编辑器 / 排版 / 封面共享。
+  articleTopicBatchId: null,
+  articleTopicId: null,
 };

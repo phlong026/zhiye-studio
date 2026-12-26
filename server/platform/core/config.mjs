@@ -106,13 +106,31 @@ const defaults = {
     rssFallbackMinChars: 200,// 抓取全部失败时，摘要兜底降级的最小长度
     githubMinChars: 200,     // GitHub README 低于此长度视为不可用，落回通用抓取
   },
+  // 雷达「补充详情」的手动抓取预算；抓取本身走 sourceFetch + URL 抓取能力配置。
+  // 计数项或冷却时间设为 0 表示不限制。
+  radarEnrich: {
+    perEventFetchLimit: 0,    // 每次点击每个事件最多联网抓取链接数；0 = 不限制
+    dailyFetchLimit: 0,       // 每 UTC 日全站最多联网尝试次数；0 = 不限制
+    failureCooldownMs: 3600000, // 失败记录冷却，期间不重试
+    maxContentChars: 30000,   // 单篇正文入库上限
+    maxBulkEvents: 9,         // 一次批量补充最多事件数
+    maxConcurrentEvents: 3,   // 批量补充并发事件数
+  },
+  // 归组后、标签/事件卡/价值评估前的统一证据补证。只做抓取与规范化，不新增模型调用；
+  // 证据快照供雷达、创作记录和后续外部 Agent 共用。每日联网预算沿用 radarEnrich.dailyFetchLimit。
+  radarEvidence: {
+    enabled: true,
+    autoEventLimit: 12,       // 每轮优先补证的事件数，关注事件始终优先纳入
+    perEventFetchLimit: 2,    // 自动补证每个事件最多尝试的链接数
+    maxConcurrentEvents: 2,
+  },
   // AI 后台任务并发：候选级任务（文章 / 图文 / 排版 / 自主写作）按候选并行，
   // 批次级任务（打标 / 研判 / 自动流程）同批次互斥；超出上限的任务排队等待。
   aiJobs: { maxConcurrent: 2 },
   // 用户交互型 Agent 允许完成“读取资料 → 检索/搜索 → 更新底稿 → 回复”的完整回合。
   conversationAgent: {
     maxModelSteps: 6, maxToolCalls: 10, maxParallelToolCalls: 3,
-    maxToolResultChars: 12000, maxTotalToolResultChars: 64000, timeoutMs: 180000,
+    maxToolResultChars: 12000, maxTotalToolResultChars: 64000, timeoutMs: 600000,
   },
   // 成稿字数门禁（可见字符，口径见 server/shared/domain/markdown-visible-chars.mjs）：
   // 成稿 / 早报 / 自主写作三条链路与编辑器终稿保存统一从这里读取；

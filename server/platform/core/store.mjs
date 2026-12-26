@@ -36,6 +36,14 @@ export function configureStoreServices({ candidateSelectionFactory, socialTempla
 }
 
 
+function isGitHubRepositoryUrl(value) {
+  try {
+    const url = new URL(String(value || ''));
+    return ['github.com', 'www.github.com'].includes(url.hostname.toLowerCase())
+      && url.pathname.split('/').filter(Boolean).length === 2;
+  } catch { return false; }
+}
+
 export class Store {
   constructor(dbPath, options = {}) {
     this.preferredBatchId = options.preferredBatchId || null;
@@ -144,8 +152,8 @@ export class Store {
 
 
 
-  createBatch({ date, title, note = '', batchType = 'regular', requestedTracks = ['article'] }) {
-    const id = this.repositories.batches.create({ date, title, note, batchType, requestedTracks });
+  createBatch({ date, title, note = '', userCreativeIntent, selectionContext = '', batchType = 'regular', requestedTracks = ['article'], curationMode = '' }) {
+    const id = this.repositories.batches.create({ date, title, note, userCreativeIntent, selectionContext, batchType, requestedTracks, curationMode });
     return this.getBatch(id);
   }
 
@@ -155,15 +163,17 @@ export class Store {
     const safeUrls=[...new Set((urls||[]).map((value)=>String(value||'').trim()).filter(Boolean))];
     if(!safeUrls.length)throw new Error('请至少提供一个素材链接');
     for(const value of safeUrls){let parsed;try{parsed=new URL(value);}catch{throw new Error(`素材链接无效：${value}`);}if(!['http:','https:'].includes(parsed.protocol))throw new Error(`素材链接仅支持 HTTP/HTTPS：${value}`);}
-    const tracks=[...new Set((requestedTracks||[]).filter((value)=>['article','social_cards'].includes(value)))];
-    if(!tracks.length)throw new Error('请至少选择文章或图文方向');
+    const tracks=[...new Set((requestedTracks||[]).filter((value)=>['article','social_cards','tool_cards','micro_post'].includes(value)))];
+    if(!tracks.length)throw new Error('请至少选择文章、图文或贴文方向');
+    if(tracks.includes('tool_cards')&&tracks.includes('social_cards'))throw new Error('工具图文与事件图文只能选择一个方向');
+    if(tracks.includes('tool_cards')&&!isGitHubRepositoryUrl(safeUrls[0]))throw new Error('工具图文仅适用于以 GitHub 仓库链接开头的项目');
     const batch=this.createBatch({date,title:`突发专题｜${safeTitle}`,note,batchType:'breaking',requestedTracks:tracks});
     const hotspot=this.addManualHotspot(batch.id,{title:safeTitle,url:safeUrls[0],notes:note,materialUrls:safeUrls});
     return {...this.getBatch(batch.id),intake_hotspot_id:hotspot.id};
   }
 
-  listBatches(limit = 60) {
-    return this.repositories.batches.list(limit);
+  listBatches(limit = 60, options = {}) {
+    return this.repositories.batches.list(limit, options);
   }
 
   saveEventResolutionShadow(batchId, shadow) {
@@ -325,8 +335,8 @@ export class Store {
     return this.listCandidates(batchId);
   }
 
-  createCompositeCandidate(batchId, hotspotIds, { title='', poolRole='综合选题', tracks=['article'], dimension='event', editorialMode='manual' } = {}) {
-    const id = this.repositories.candidates.createComposite(batchId, hotspotIds, { title, poolRole, tracks, dimension, editorialMode });
+  createCompositeCandidate(batchId, hotspotIds, { title='', poolRole='综合选题', tracks=['article'], dimension='event', editorialMode='manual', matchTitle=false } = {}) {
+    const id = this.repositories.candidates.createComposite(batchId, hotspotIds, { title, poolRole, tracks, dimension, editorialMode, matchTitle });
     return id == null ? null : this.getCandidate(id);
   }
 
@@ -424,8 +434,8 @@ export class Store {
     return this.repositories.editorial.clearMessages(candidateId);
   }
 
-  saveDocument({ batchId, candidateId = null, kind, title = '', content = '', filePath = null, status = 'draft', reviewState = null, reviewedContentHash = null, reviewedAt = null }) {
-    return this.repositories.content.saveDocument({ batchId, candidateId, kind, title, content, filePath, status, reviewState, reviewedContentHash, reviewedAt });
+  saveDocument({ batchId, candidateId = null, kind, title = '', content = '', filePath = null, status = 'draft', reviewState = null, reviewedContentHash = null, reviewedAt = null, reviewAcknowledgement = null, expectedDocument = null }) {
+    return this.repositories.content.saveDocument({ batchId, candidateId, kind, title, content, filePath, status, reviewState, reviewedContentHash, reviewedAt, reviewAcknowledgement, expectedDocument });
   }
 
   getDocument(batchId, candidateId, kind) {
@@ -468,6 +478,8 @@ export class Store {
   updateModelCall(id, fields) {
     return this.repositories.runtimeAudit.updateModelCall(id, fields);
   }
+
+  usageRows() { return this.repositories.runtimeAudit.usageRows(); }
 
   listModelCalls(limit = 100) {
     return this.repositories.runtimeAudit.listModelCalls(limit);
@@ -518,8 +530,8 @@ export class Store {
     return this.repositories.runtimeAudit.listSkillVersions(skillId);
   }
 
-  createAiRun({ id, batchId, type, provider }) {
-    return this.repositories.aiRuns.create({ id, batchId, type, provider });
+  createAiRun(input) {
+    return this.repositories.aiRuns.create(input);
   }
 
   updateAiRun(id, fields) {

@@ -45,6 +45,21 @@ test('实际模型用途都映射到对应流程档位，避免静默回退', ()
   assert.equal(gateway.resolveForInput({ provider:'base', purpose:'daily-repair' }).providerName, 'quality');
   assert.equal(gateway.resolveForInput({ provider:'base', purpose:'tutorial-repair' }).providerName, 'quality');
   assert.equal(gateway.resolveForInput({ provider:'base', purpose:'social-card-ai-visual-generation-agent' }).providerName, 'quality');
+  assert.equal(stageForPurpose('radar-facts'), 'radar.facts');
+  assert.equal(stageForPurpose('radar-relations'), 'radar.relations');
+  assert.equal(stageForPurpose('radar-value'), 'radar.value');
+  assert.equal(stageForPurpose('radar-topics'), 'radar.topics');
+});
+
+test('雷达事实与关系用低成本阶段，选题拆解用较高能力阶段，未配档位仍回退默认模型', () => {
+  const gateway = makeGateway({
+    'radar.facts':'fast', 'radar.relations':'fast', 'radar.value':'fast', 'radar.topics':'quality',
+  });
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'radar-facts' }).providerName, 'fast');
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'radar-relations' }).providerName, 'fast');
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'radar-value' }).providerName, 'fast');
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'radar-topics' }).providerName, 'quality');
+  assert.equal(makeGateway({}).resolveForInput({ provider:'base', purpose:'radar-value' }).providerName, 'base');
 });
 
 test('四档模型配置通过网关生效，未配档位时保持旧行为', () => {
@@ -62,6 +77,9 @@ test('页面只配置四档模型，流程节点由程序按档位映射', () =>
   assert.equal(stageModels.typeset, 'deterministic');
   assert.equal(stageModels['graphic-generation.layout-repair'], 'fast');
   assert.equal(stageModels['graphic-generation.ai-visual'], 'quality');
+  assert.equal(stageModels['radar.facts'], 'fast');
+  assert.equal(stageModels['radar.value'], 'fast');
+  assert.equal(stageModels['radar.topics'], 'base');
 });
 
 test('阶段子配置优先于父节点配置', () => {
@@ -76,6 +94,21 @@ test('deterministic 阶段显式阻止模型调用', () => {
   assert.throws(() => gateway.resolveForInput({ provider:'base', purpose:'typeset-html' }), /不调用模型/);
   const resolved = resolveStageModelProvider({ stage:'typeset.html-llm', providers:gateway.config.providers, stageModels:{ 'typeset.html-llm':'deterministic' }, fallbackProvider:'base' });
   assert.equal(resolved.disabled, true);
+});
+
+test('deterministic 父阶段不阻断未配置子阶段继承任务模型', () => {
+  const gateway = makeGateway(stageModelsFromProfiles({ fast:'fast', deterministic:'deterministic' }));
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'typeset-html' }).providerName, 'base');
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'magazine-design' }).providerName, 'fast');
+  assert.throws(() => gateway.resolveForInput({ provider:'base', stage:'typeset', purpose:'typeset-html' }), /不调用模型/);
+});
+
+test('历史快照里的 deterministic 父阶段不阻断未配置子阶段继承任务模型', () => {
+  const snapshot = { snapshot:{ modelProvider:'base', stageModels:{ typeset:'deterministic' },
+    stageModelsResolved:{ typeset:{ provider:'', model:'', disabled:true } } } };
+  const gateway = makeGateway({}, snapshot);
+  assert.equal(gateway.resolveForInput({ provider:'base', purpose:'typeset-html', generationSnapshotId:'snapshot-1' }).providerName, 'base');
+  assert.throws(() => gateway.resolveForInput({ provider:'base', stage:'typeset', generationSnapshotId:'snapshot-1' }), /不调用模型/);
 });
 
 test('阶段模型路由优先使用历史快照，避免重试时读取新配置', () => {

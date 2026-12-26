@@ -1,10 +1,11 @@
+import { deliveryInputs, recordDelivery } from './delivery-check.mjs';
 import fs from 'node:fs';
 import { resolvePrompt } from '../../../platform/llm/prompt-registry.mjs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { buildImagesMarkdown, getImageWorkspace, imageManifestFile, parseImagePlaceholders, registerGeneratedImageAssets, registerGeneratedSlotImage, uploadImageToCdn } from './image-workflow.mjs';
-import { generateArticleImage } from './article-image-generator.mjs';
+import { readArticleImagePlan, buildImagesMarkdown, getImageWorkspace, imageManifestFile, parseImagePlaceholders, registerGeneratedImageAssets, registerGeneratedSlotImage, uploadImageToCdn } from './image-workflow.mjs';
+import { generateArticleImage, managedSpec, imageVersion } from './article-image-generator.mjs';
 import { loadSkillBundle } from '../../../platform/llm/skill-runtime.mjs';
 import { batchArticlesDir, candidateArticleDir } from '../../../platform/core/workspace-paths.mjs';
 import { executeCapability } from '../../../platform/tools/capability-runtime.mjs';
@@ -12,14 +13,14 @@ import { createStoreExecutionLogger } from '../../../platform/tools/execution-lo
 
 // capability-call: cap_diagram_mermaid_render, cap_diagram_echarts_render
 import { bindGenerationSnapshot, prepareSkillRun } from '../../../platform/skills/pipeline-runtime.mjs';
-import { parseModelJson } from '../../../platform/llm/model-json.mjs';
-import { enforceWechatFlowLayout, extractHtmlModelOutput, htmlPreservesStructure } from '../../../shared/rendering/typeset-output.mjs';
-import { markdownToHtml, normalizeDesignTokens } from '../../../shared/rendering/markdown-renderer.mjs';
-import { validateTypesetDesignScheme } from './typeset-design-scheme.mjs';
-import { visualDirectionReference } from '../../../shared/themes/visual-direction-catalog.mjs';
-import { getAccountContext } from '../../../platform/application/account-context-service.mjs';
+import { ensureArticleDesign } from './article-design.mjs';
+import { enforceWechatFlowLayout, extractHtmlModelOutput, htmlPreservesStructure, htmlDraftIsWellFormed } from '../../../shared/rendering/typeset-output.mjs';
+import { markdownToHtml } from '../../../shared/rendering/markdown-renderer.mjs';
 
-export { enforceWechatFlowLayout, extractHtmlModelOutput, htmlPreservesStructure } from '../../../shared/rendering/typeset-output.mjs';
+import { getAccountContext } from '../../../platform/application/account-context-service.mjs';
+import { evaluateTypesetEligibility } from './typeset-eligibility.mjs';
+
+export { enforceWechatFlowLayout, extractHtmlModelOutput, htmlPreservesStructure, htmlHasMalformedAttributes, htmlDraftIsWellFormed } from '../../../shared/rendering/typeset-output.mjs';
 export { markdownToHtml } from '../../../shared/rendering/markdown-renderer.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -32,14 +33,11 @@ function writeFile(filePath, content) {
   return fs.statSync(filePath);
 }
 
-function addArtifact(store, batchId, kind, name, filePath, trace = {}) {
+function addArtifactBase(store, batchId, kind, name, filePath, trace = {}) {
   const stat = fs.statSync(filePath);
-  store.upsertArtifact({ batchId, kind, name, path: filePath, size: stat.size, modifiedAt: stat.mtime.toISOString(), rootRunId: trace.rootRunId ?? null, workflowRunId: trace.workflowRunId ?? null, stageId: trace.stageId ?? null });
+  store.upsertArtifact({ batchId, kind, name, path: filePath, size: stat.size, modifiedAt: stat.mtime.toISOString(), candidateId: trace.candidateId ?? null, track: trace.track ?? '', rootRunId: trace.rootRunId ?? null, workflowRunId: trace.workflowRunId ?? null, stageId: trace.stageId ?? null });
 }
 
-function parseJson(result, store) {
-  return parseModelJson(result,{store,label:'排版设计'});
-}
 
 const TYPESET_SKILLS = [
   'wechat-article-typeset', 'wechat-md-render', 'magazine-design-advisor',
@@ -93,12 +91,22 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
   if ((!daily&&(!candidate||candidate.batch_id!==batchId))||(daily&&candidate)) throw new Error('待排版文稿不存在或不属于当前批次');
   const batch = store.getBatch(batchId);
   const workdir = daily?path.join(batchArticlesDir(workspaceRoot,batch),'daily'):candidateArticleDir(workspaceRoot, batch, candidate);
+  // 排版产生的派生产物（排版 HTML / 图片就绪文章 / HTML 初稿等）必须归属于当前候选，
+  // 否则同一创作记录有多个文章候选时，交付包会按 batch 混在一起。每日早报文章是记录级产物，不绑定候选。
+  const addArtifact = (targetStore, targetBatchId, kind, name, filePath, trace = {}) => addArtifactBase(targetStore, targetBatchId, kind, name, filePath, { ...trace, candidateId: daily ? null : candidateId, track: 'article' });
   const finalPath = daily?path.join(workdir,'03-FINAL.md'):path.join(workdir, '09-FINAL.md');
-  if (!fs.existsSync(finalPath)) throw new Error(`缺少 ${path.basename(finalPath)}，请先保存终稿`);
-  const finalDocument=store.getDocument?.(batchId,candidateId,daily?'daily-final':'final');
-  if(finalDocument?.status==='needs_review')throw new Error('终稿已生成但仍有待编辑问题，请先在文章编辑器修改并保存后再排版');
+  const eligibility=evaluateTypesetEligibility({store,batchId,candidateId:daily?null:candidateId,documentKind:daily?'daily-final':'final',workspaceRoot});
+  if(!eligibility.eligible){const error=new Error(eligibility.failure.message);error.failure=eligibility.failure;throw error;}
+  const finalDocument=eligibility.document;
   const skills = loadTypesetSkills(skillsWorkspaceRoot);
-  const typesetRuntime=await prepareSkillRun({gateway,store,batchId,candidateId,purpose:'typeset',bundles:Object.values(skills),provider,snapshotId});
+  // 编辑器／预览页「排版设计模型」是本次排版的明确选择：作为本次快照的阶段覆盖，
+  // 优先于全局阶段档位；未指定模型或复用历史快照时继续按阶段模型路由。
+  const selectedProvider = !snapshotId && provider && gateway.config?.providers?.[provider] ? provider : null;
+  const stageModelOverrides = selectedProvider ? {
+    'typeset.design': selectedProvider,
+    ...(draftMode === 'llm' ? { 'typeset.html-llm': selectedProvider } : {}),
+  } : null;
+  const typesetRuntime=await prepareSkillRun({gateway,store,batchId,candidateId,purpose:'typeset',bundles:Object.values(skills),provider,snapshotId,stageModelOverrides});
   gateway=bindGenerationSnapshot(gateway,typesetRuntime.snapshotId);
   provider=typesetRuntime.provider;
   const stages = [];
@@ -112,25 +120,22 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
   };
   const renderedPath = path.join(workdir, '09-FINAL.rendered.md');
   onProgress('排版 1/6：按总契约执行 wechat-md-render');
-  await runScript(skillScript(skills['wechat-md-render'], 'scripts', 'md-render.js'), [finalPath, renderedPath], workdir);
+  const planInput = readArticleImagePlan(workdir, finalPath, { strict:true });
+  const renderInput = path.join(workdir, 'typeset-source.md');
+  writeFile(renderInput, planInput);
+  await runScript(skillScript(skills['wechat-md-render'], 'scripts', 'md-render.js'), [renderInput, renderedPath], workdir);
   if (!fs.readFileSync(renderedPath, 'utf8').trim()) throw new Error('预渲染结果为空');
   record('rendered', 'wechat-md-render', renderedPath);
   addArtifact(store, batchId, '预渲染文章', path.basename(renderedPath), renderedPath, { rootRunId, workflowRunId, stageId: 'rendered' });
 
   const providerConfig = typesetRuntime.providerConfig;
   onProgress('排版 2/6：按总契约执行 magazine-design-advisor');
-  const designResult = await gateway.complete({ provider, purpose: 'magazine-design', batchId, candidateId, jsonMode: true,
-    maxOutputTokens: Math.min(3200, providerConfig.maxOutputTokens), messages: [
-      { role: 'system', protected: true, content: `${skills['wechat-article-typeset'].prompt}\n\n## 当前阶段子技能\n${skills['magazine-design-advisor'].prompt}\n\n${visualDirectionReference('article')}\n\n${resolvePrompt('articles.typeset-design-contract').text}` },
-      { role: 'user', protected: true, content: fs.readFileSync(renderedPath, 'utf8').slice(0, 16000) },
-    ] });
-  const design = parseJson(designResult, store);
-  const designCheck = validateTypesetDesignScheme(design.tokens);
-  if (!designCheck.valid) throw new Error(`排版设计方案未通过共享校验：${designCheck.issues.map((item) => `${item.field} ${item.message}`).join('；')}`);
+  const design = await ensureArticleDesign({ workdir, markdown: finalDocument.content, workspaceRoot: skillsWorkspaceRoot,
+    gateway, store, batchId, candidateId, provider, skills, maxOutputTokens: providerConfig.maxOutputTokens, onProgress });
   const schemePath = path.join(workdir, '09-FINAL.design-scheme.md');
   const tokensPath = path.join(workdir, 'magazine-design-tokens.json');
   writeFile(schemePath, design.schemeMarkdown || '# 杂志设计方案\n\n克制、清晰、移动端优先。');
-  const htmlTokens = normalizeDesignTokens(design.tokens);
+  const htmlTokens = design.tokens;
   writeFile(tokensPath, JSON.stringify(htmlTokens, null, 2));
   const chartTokensPath = path.join(workdir, 'chart-design-tokens.json');
   // The article design is the sole visual source for HTML, charts, and generated structured images.
@@ -169,6 +174,13 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
       throw new Error(`${label} 图表渲染失败，已停止排版以避免丢图：${detail}`);
     }
     chartReport = toolResult.data;
+    if (label === 'Mermaid' && chartReport.quality?.length) {
+      const qualityPath = path.join(workdir, 'images', 'mermaid-quality.json');
+      addArtifact(store, batchId, 'Mermaid 移动端质量报告', path.basename(qualityPath), qualityPath,
+        { rootRunId, workflowRunId, stageId:'images' });
+      const warnings = chartReport.quality.filter(item => item.needsReview);
+      if (warnings.length) onProgress(`Mermaid 有 ${warnings.length} 张图需检查手机阅读效果，详见质量报告`);
+    }
     chartReadyPath = chartPath;
     const generatedWorkspace = registerGeneratedImageAssets(workdir, label, chartReport.images || []);
     const generatedPaths = new Set((chartReport.images || []).map((item) => String(item).replaceAll('\\', '/')));
@@ -184,17 +196,32 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
   }
   // 普通统计卡/时间线、ER 图与 Mermaid/ECharts 走排版期确定性生成链。
   // 漫画和漫改数据卡需要外部图像工具产物，不能在这里降级成无插画的普通数据卡。
-  const structuredImages = parseImagePlaceholders(fs.readFileSync(chartReadyPath, 'utf8')).filter((item) =>
-    ['timeline','erdiagram'].includes(item.generate?.kind) || (item.generate?.kind === 'datacard' && item.generate?.style !== 'manga'));
-  for (const item of structuredImages) {
-    const label = item.generate.kind === 'timeline' ? '时间线' : item.generate.kind === 'erdiagram' ? 'ER 图' : '统计卡';
+  const assets = new Map(getImageWorkspace(workdir).items.map(item => [item.id,item]));
+  for (const item of parseImagePlaceholders(fs.readFileSync(chartReadyPath, 'utf8'))) {
+    const saved = assets.get(item.id);
+    const meta = saved?.generation;
+    const spec = managedSpec(saved, item.generate);
+    if (!spec) continue;
+    const label = {timeline:'时间线',erdiagram:'ER 图',datacard:'统计卡',diagram:'机制图'}[spec.kind];
     try {
+      const matched = meta?.imageVersion === imageVersion(spec,item.ratio,articleRenderTokens,meta?.design);
+      const local = saved?.localPath && fs.existsSync(saved.localPath) && fs.statSync(saved.localPath).size > 0;
+      if (matched && (local || (effectiveImageDeliveryMode === 'cdn' && saved.status === 'cdn'))) {
+        onProgress(`排版 3/6：复用同版${label}「${item.content}」`);
+        if (effectiveImageDeliveryMode === 'cdn' && saved.status !== 'cdn' && autoUploadGeneratedImages)
+          await uploadIfConfigured(workdir, item.id, { authorizedExternalWrite:true, allowedCapabilities:typesetRuntime.allowedCapabilities,
+            store,batchId,candidateId,generationSnapshotId:typesetRuntime.snapshotId,skillId:'wechat-article-typeset',rootRunId,workflowRunId,stageId });
+        continue;
+      }
       onProgress(`排版 3/6：${label}「${item.content}」按文章设计方案生成`);
       const generated = await generateArticleImageFn({
-        workspaceRoot, workdir, slotId:item.id, generate:item.generate, ratio:item.ratio,
-        tokens:articleRenderTokens,
+        workspaceRoot,workdir,slotId:item.id,generate:spec,ratio:item.ratio,
+        tokens:articleRenderTokens, design:meta?.design,
       });
-      registerGeneratedSlotImage(workdir, item.id, generated.localPath);
+      registerGeneratedSlotImage(workdir, item.id, generated.localPath, {
+        source:saved?.source, copyright:saved?.copyright,
+        generation:{...meta,design:generated.design,imageVersion:generated.imageVersion},
+      });
       if (effectiveImageDeliveryMode === 'cdn' && autoUploadGeneratedImages) {
         onProgress(`排版 3/6：${label}「${item.content}」图片已更新，正在上传 CDN`);
         await uploadIfConfigured(workdir, item.id, { authorizedExternalWrite:true, allowedCapabilities:typesetRuntime.allowedCapabilities,
@@ -217,7 +244,8 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
   }
   const imageResult = buildImagesMarkdown(workdir, fs.readFileSync(chartReadyPath, 'utf8'), { imageDeliveryMode: effectiveImageDeliveryMode });
   if (effectiveImageDeliveryMode !== 'local' && imageResult.unresolved.length) throw new Error(`配图尚未就绪：${imageResult.unresolved.join('、')}，请先提供图片并上传 CDN`);
-  const imagesPath = path.join(workdir, '09-FINAL.images.md');
+  const versionInputs = deliveryInputs(workdir, eligibility.contentHash);
+  const imagesPath = path.join(workdir, daily ? '03-FINAL.images-ready.md' : '09-FINAL.images-ready.md');
   writeFile(imagesPath, imageResult.content);
   addArtifact(store, batchId, '图片就绪文章', path.basename(imagesPath), imagesPath, { rootRunId, workflowRunId, stageId: 'images' });
   const manifestPath = imageManifestFile(workdir);
@@ -241,10 +269,13 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
         }), protected: true },
       ] });
     const htmlContent = extractHtmlModelOutput(htmlGenResult.content);
-    // If AI output lacks basic HTML structure, fallback to deterministic converter
-    const useModelHtml = /<\/?h[1-3]/i.test(htmlContent) && htmlPreservesStructure(imageResult.content, htmlContent);
+    // If AI output lacks basic HTML structure or uses invalid/smart-quote attribute delimiters, fallback to deterministic converter.
+    const malformedAttributes = !htmlDraftIsWellFormed(htmlContent);
+    const useModelHtml = /<\/?h[1-3]/i.test(htmlContent) && htmlPreservesStructure(imageResult.content, htmlContent) && !malformedAttributes;
     writeFile(draftHtml, enforceWechatFlowLayout(useModelHtml ? htmlContent : markdownToHtml(imageResult.content, articleRenderTokens)));
-    draftDetail = useModelHtml ? 'AI 排版初稿通过结构保真门禁' : 'AI 排版初稿未通过结构保真门禁，使用确定性转换器';
+    draftDetail = useModelHtml ? 'AI 排版初稿通过结构保真门禁'
+      : malformedAttributes ? 'AI 排版初稿含非法属性引号，使用确定性转换器'
+        : 'AI 排版初稿未通过结构保真门禁，使用确定性转换器';
   } else {
     // 眉题取账号名（没有账号配置时省略）；视觉参数完全来自本篇设计 Tokens。
     let kicker = '';
@@ -273,6 +304,7 @@ export async function runTypesetPipeline({ gateway, store, batchId, candidateId,
   let gateResult;
   try { gateResult = JSON.parse(gate.stdout.trim().split(/\r?\n/).at(-1)); } catch { throw new Error(`无法解析排版门禁结果：${gate.stdout}`); }
   if (!gateResult.valid) throw new Error(`排版门禁未通过：${(gateResult.issues || []).join('、')}`);
+  recordDelivery(workdir, { ...versionInputs, localSlots: imageResult.localPlaceholderCount || 0 });
   record('gate', 'wechat-html-check-no-div', finalHtml, 'completed', JSON.stringify(gateResult));
   addArtifact(store, batchId, '门禁后 HTML', path.basename(finalHtml), finalHtml, { rootRunId, workflowRunId, stageId: 'gate' });
 
