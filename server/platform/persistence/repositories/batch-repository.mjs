@@ -11,32 +11,56 @@ function localTimeOf(date) {
 export class BatchRepository {
   constructor(db) { this.db = db; }
 
+  // 只包同步写入。批次创建可在雷达导入事务内执行，内层不能提交外层的变更。
+  withWriteTransaction(write) {
+    const nested = this.db.isTransaction;
+    this.db.exec(nested ? 'SAVEPOINT batch_write' : 'BEGIN IMMEDIATE');
+    try {
+      const result = write();
+      this.db.exec(nested ? 'RELEASE batch_write' : 'COMMIT');
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec(nested ? 'ROLLBACK TO batch_write; RELEASE batch_write' : 'ROLLBACK');
+      throw error;
+    }
+  }
+
   create({ date, title, note = '', userCreativeIntent, selectionContext = '', batchType = 'regular', requestedTracks = ['article'], curationMode = '' }) {
     const now = new Date().toISOString();
     // 雷达创作只有显式传入的 userCreativeIntent 才算纯用户意图；旧调用里的 note 可能是混合备注。
     const intent = String(userCreativeIntent === undefined ? (curationMode === 'radar' ? '' : note) : (userCreativeIntent || '')).trim();
     const context = String(selectionContext || '').trim();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.withWriteTransaction(() => {
       const dailySequence = this.reserveDailySequence(date);
       const safeTitle = String(title ?? '').trim();
       const finalTitle = safeTitle || `${date} ${localTimeOf(new Date(now))} · 每日选题 #${String(dailySequence).padStart(2, '0')}`;
-    const insert=this.db.prepare(`INSERT INTO batches
-      (id, batch_date, title, batch_type, requested_tracks, status, stage, note, user_creative_intent, selection_context, daily_sequence, created_at, updated_at, curation_mode)
-      VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insert=this.db.prepare(`INSERT INTO batches
+        (id, batch_date, title, batch_type, requested_tracks, status, stage, note, user_creative_intent, selection_context, daily_sequence, created_at, updated_at, curation_mode)
+        VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?)`);
       for(let attempt=0;attempt<5;attempt+=1){
         const id=`${date}-${crypto.randomBytes(5).toString('hex')}`;
         try{
           insert.run(id,date,finalTitle,batchType,JSON.stringify(requestedTracks),curationMode==='radar' ? 'synthesis' : 'collect',note,intent,context,dailySequence,now,now,curationMode==='radar' ? 'radar' : '');
-          this.db.exec('COMMIT');
           return id;
         }catch(error){if(!String(error.message).includes('UNIQUE'))throw error;}
       }
       throw new Error('批次 ID 生成冲突，请重试');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
+  }
+
+  curatedAppendState(id) {
+    const batch = this.db.prepare(`SELECT id,batch_type,curation_mode,status,stage,lifecycle_status,
+      note,user_creative_intent,selection_context FROM batches WHERE id=?`).get(id);
+    if (!batch) return null;
+    // 不按文章轨道筛选，也不让缺失轨道的候选落入“无候选”的可追加分支。
+    batch.candidate_tracks = this.db.prepare(`SELECT t.status,t.pool_role FROM candidates c
+      LEFT JOIN candidate_tracks t ON t.candidate_row_id=c.id WHERE c.batch_id=?`).all(id);
+    batch.hotspots = this.db.prepare('SELECT source FROM hotspots WHERE batch_id=?').all(id);
+    return batch;
+  }
+
+  linkedRadarEvents(batchId) {
+    return new Set(this.db.prepare('SELECT event_id FROM radar_event_links WHERE batch_id=?').all(batchId).map(row => row.event_id));
   }
 
   reserveDailySequence(date) {

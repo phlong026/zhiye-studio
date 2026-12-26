@@ -41,7 +41,7 @@ function mergeCuratedText(base, blocks = []) {
   let note = String(base || '').trim();
   for (const block of blocks) {
     const value = String(block || '').trim();
-    if (!value || note.includes(value)) continue;
+    if (!value || `\n${note}\n`.includes(`\n${value}\n`)) continue;
     note = note ? `${note}\n${value}` : value;
   }
   return note;
@@ -59,10 +59,56 @@ function mergeCuratedIntent(base, value) {
   return note;
 }
 
-function importCuratedRadarSelection({ store, batch, selection }) {
+function curatedAppendProblem(batch) {
+  if (!batch) return { status: 404, error: '批次不存在' };
+  if (batch.batch_type !== 'regular' || batch.curation_mode !== 'radar') {
+    return { status: 400, error: '只能把雷达选题加入创作记录；突发专题和常规采集批次不接收该操作' };
+  }
+  if (batch.lifecycle_status !== 'active' || batch.status === 'completed') {
+    return { status: 409, error: '该创作记录已归档或已完成，请新建创作记录或重新激活后再追加选题' };
+  }
+  const tracks = batch.candidate_tracks;
+  if (tracks.length && !(batch.status === 'draft' && batch.stage === 'synthesis'
+    && tracks.every(track => track.status === 'pooled' && ['雷达事件', '工具图文', '事件图文'].includes(track.pool_role)))) {
+    return { status: 409, error: '该创作记录已经开始生成候选，请新建创作记录或移除候选后再追加选题' };
+  }
+  return null;
+}
+
+function createCuratedBatch(store, input, selection) {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(input.date ?? '') ? input.date : new Date().toISOString().slice(0, 10);
+  const first = selection.events[0] || {};
+  const defaultTitle = `创作记录｜${first.topic?.title || first.eventTitle || '雷达选题'}`;
+  const userCreativeIntent = String(input.note || '').trim();
+  const selectionContext = (Array.isArray(selection.noteBlocks) ? selection.noteBlocks : []).join('\n').trim();
+  return store.createBatch({
+    date, title: String(input.title || '').trim() || defaultTitle,
+    note: userCreativeIntent, userCreativeIntent, selectionContext,
+    requestedTracks: ['article', 'social_cards'], curationMode: 'radar',
+  });
+}
+
+function appendCuratedNotes(batches, batch, input, selection) {
+  const previous = curatedNoteParts(batch);
+  const userCreativeIntent = mergeCuratedIntent(previous.intent, input.note);
+  const selectionContext = mergeCuratedText(previous.context, selection.noteBlocks);
+  if (userCreativeIntent !== (batch.user_creative_intent || '') || selectionContext !== (batch.selection_context || '')
+    || userCreativeIntent !== (batch.note || '')) {
+    batches.update(batch.id, { user_creative_intent: userCreativeIntent, selection_context: selectionContext, note: userCreativeIntent });
+  }
+}
+
+function importCuratedRadarSelection({ store, batch, radar, selection }) {
   const existing = new Set((batch.hotspots || []).map((hotspot) => hotspot.source));
   const items = selection.items.filter((item) => !existing.has(item.sourceKey));
   if (items.length) store.addHotspots(batch.id, 'radar-curated', items);
+  const linked = radar?.linkBatch?.(batch.id, selection.link);
+  // 重复导入可以新增 0 条关联，但每个待关联的事件都必须能查到。
+  const eventIds = [...(selection.link?.eventIds || []), ...(linked?.eventIds || [])];
+  if (eventIds.length || selection.link?.itemIds?.length) {
+    const saved = store.repositories.batches.linkedRadarEvents(batch.id);
+    if (!eventIds.length || eventIds.some(id => !saved.has(String(id)))) throw new Error('雷达事件关联失败，请重新导入');
+  }
   return { added: items.length, skipped: selection.items.length - items.length, itemCount: selection.items.length, eventCount: selection.events.length };
 }
 
@@ -97,59 +143,35 @@ export async function handleBatchRoutes({ request, response, pathname, searchPar
     const date = /^\d{4}-\d{2}-\d{2}$/.test(input.date ?? '') ? input.date : new Date().toISOString().slice(0, 10);
     return respond(json, response, 201, store.createBatch({ date, title: input.title, note: input.note }));
   }
-  if (request.method === 'POST' && pathname === '/api/batches/curated') {
-    try {
-      const input = await body(request);
-      if (Object.hasOwn(input, 'outputKind')) return respond(json, response, 400, { error: '雷达创作已自动分流，请移除 outputKind' });
-      const prepared = await radar?.prepareCuratedTopics?.(input.radarLink, models);
-      const selection = prepared?.selection || radar?.curatedSelection?.(input.radarLink);
-      if (!selection?.items?.length) return respond(json, response, 400, { error: '没有找到可导入的雷达选题素材，请重新选择事件或选题' });
-      const tracks = ['article', 'social_cards'];
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(input.date ?? '') ? input.date : new Date().toISOString().slice(0, 10);
-      const first = selection.events[0] || {};
-      const defaultTitle = `创作记录｜${first.topic?.title || first.eventTitle || '雷达选题'}`;
-      const userCreativeIntent = String(input.note || '').trim();
-      const selectionContext = (Array.isArray(selection.noteBlocks) ? selection.noteBlocks : []).join('\n').trim();
-      const batch = store.createBatch({
-        date, title: String(input.title || '').trim() || defaultTitle,
-        note: userCreativeIntent,
-        userCreativeIntent,
-        selectionContext,
-        requestedTracks: tracks.length ? tracks : ['article'], curationMode: 'radar',
-      });
-      const imported = importCuratedRadarSelection({ store, batch, selection });
-      radar?.linkBatch?.(batch.id, selection.link);
-      return respond(json, response, 201, { ...store.getBatch(batch.id), radar_selection: { ...imported, topicWarnings: prepared?.warnings || [], events: selection.events.map(({ eventId, eventTitle, topic, itemIds }) => ({ eventId, eventTitle, topic, itemCount: itemIds.length })) } });
-    } catch (error) { return respond(json, response, 400, { error: error.message }); }
-  }
   const curatedSelectionMatch = pathname.match(/^\/api\/batches\/([^/]+)\/radar-selection$/);
-  if (curatedSelectionMatch && request.method === 'POST') {
-    const batchId = decodeURIComponent(curatedSelectionMatch[1]);
-    const batch = store.getBatch(batchId);
-    if (!batch) return respond(json, response, 404, { error: '批次不存在' });
-    if (batch.batch_type !== 'regular' || batch.curation_mode !== 'radar') {
-      return respond(json, response, 400, { error: '只能把雷达选题加入创作记录；突发专题和常规采集批次不接收该操作' });
-    }
-    if (store.listCandidates?.(batch.id).length && !(batch.status === 'draft' && batch.stage === 'synthesis'
-      && store.listCandidates(batch.id).every(candidate => candidate.tracks?.every(track =>
-        track.status === 'pooled' && ['雷达事件', '工具图文', '事件图文'].includes(track.pool_role))))) {
-      return respond(json, response, 409, { error: '该创作记录已经开始生成候选，请新建创作记录或移除候选后再追加选题' });
-    }
+  const creatingCurated = request.method === 'POST' && pathname === '/api/batches/curated';
+  if (creatingCurated || (curatedSelectionMatch && request.method === 'POST')) {
     try {
+      const batches = store.repositories.batches;
+      const batchId = curatedSelectionMatch ? decodeURIComponent(curatedSelectionMatch[1]) : null;
+      if (batchId) {
+        const problem = curatedAppendProblem(batches.curatedAppendState(batchId));
+        if (problem) return respond(json, response, problem.status, { error: problem.error });
+      }
       const input = await body(request);
+      if (!batchId && Object.hasOwn(input, 'outputKind')) return respond(json, response, 400, { error: '雷达创作已自动分流，请移除 outputKind' });
       const prepared = await radar?.prepareCuratedTopics?.(input.radarLink, models);
       const selection = prepared?.selection || radar?.curatedSelection?.(input.radarLink);
       if (!selection?.items?.length) return respond(json, response, 400, { error: '没有找到可导入的雷达选题素材，请重新选择事件或选题' });
-      const imported = importCuratedRadarSelection({ store, batch, selection });
-      const previous = curatedNoteParts(batch);
-      const userCreativeIntent = mergeCuratedIntent(previous.intent, input.note);
-      const selectionContext = mergeCuratedText(previous.context, selection.noteBlocks);
-      if (userCreativeIntent !== (batch.user_creative_intent || '') || selectionContext !== (batch.selection_context || '')
-        || userCreativeIntent !== (batch.note || '')) {
-        store.updateBatch(batch.id, { user_creative_intent: userCreativeIntent, selection_context: selectionContext, note: userCreativeIntent });
-      }
-      radar?.linkBatch?.(batch.id, selection.link);
-      return respond(json, response, 200, { ...store.getBatch(batch.id), radar_selection: { ...imported, topicWarnings: prepared?.warnings || [], events: selection.events.map(({ eventId, eventTitle, topic, itemIds }) => ({ eventId, eventTitle, topic, itemCount: itemIds.length })) } });
+      // 模型准备期间不占用写事务。拿到写锁后用当前记录复核候选、合并备注和去重。
+      const result = batches.withWriteTransaction(() => {
+        const batch = batchId ? batches.curatedAppendState(batchId) : createCuratedBatch(store, input, selection);
+        if (batchId) {
+          const problem = curatedAppendProblem(batch);
+          if (problem) return { status: problem.status, data: { error: problem.error } };
+          appendCuratedNotes(batches, batch, input, selection);
+        }
+        const imported = importCuratedRadarSelection({ store, batch, radar, selection });
+        const events = selection.events.map(({ eventId, eventTitle, topic, itemIds }) => ({ eventId, eventTitle, topic, itemCount: itemIds.length }));
+        return { status: batchId ? 200 : 201, data: { ...store.getBatch(batch.id),
+          radar_selection: { ...imported, topicWarnings: prepared?.warnings || [], events } } };
+      });
+      return respond(json, response, result.status, result.data);
     } catch (error) { return respond(json, response, 400, { error: error.message }); }
   }
   if (request.method === 'POST' && pathname === '/api/batches/breaking') {

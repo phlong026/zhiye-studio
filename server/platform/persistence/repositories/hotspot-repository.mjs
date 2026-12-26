@@ -3,10 +3,27 @@ function newestFirst(a,b) { return publishedTimestamp(b)-publishedTimestamp(a)||
 
 export class HotspotRepository {
   constructor(db) { this.db=db; }
-  add(batchId,sourceGroup,items) { const insert=this.db.prepare(`INSERT INTO hotspots
-    (batch_id,source,source_group,source_type,source_name,external_id,title,url,category,market_scope,score,published_at,raw_json,research_eligible,created_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(batch_id,source,title) DO UPDATE SET url=excluded.url,published_at=excluded.published_at,
-    source_group=excluded.source_group,source_type=excluded.source_type,source_name=excluded.source_name,raw_json=excluded.raw_json,research_eligible=excluded.research_eligible`);const now=new Date().toISOString();this.db.exec('BEGIN');try{for(const item of items){const sourceKey=item.sourceKey||sourceGroup,sourceType=item.sourceType||sourceGroup,sourceName=item.sourceName||sourceKey;insert.run(batchId,sourceKey,item.sourceGroup||sourceGroup,sourceType,sourceName,item.id??null,item.title,item.url??null,item.category??'待分类',item.marketScope??'待标注',item.score??null,item.publishedAt??null,JSON.stringify(item),item.researchEligible===false?0:1,now);}this.db.exec('COMMIT');}catch(error){this.db.exec('ROLLBACK');throw error;} }
+  add(batchId, sourceGroup, items) {
+    const insert = this.db.prepare(`INSERT INTO hotspots
+      (batch_id,source,source_group,source_type,source_name,external_id,title,url,category,market_scope,score,published_at,raw_json,research_eligible,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(batch_id,source,title) DO UPDATE SET url=excluded.url,published_at=excluded.published_at,
+      source_group=excluded.source_group,source_type=excluded.source_type,source_name=excluded.source_name,raw_json=excluded.raw_json,research_eligible=excluded.research_eligible`);
+    const now = new Date().toISOString();
+    this.db.exec('SAVEPOINT add_hotspots');
+    try {
+      for (const item of items) {
+        const sourceKey = item.sourceKey || sourceGroup;
+        insert.run(batchId, sourceKey, item.sourceGroup || sourceGroup, item.sourceType || sourceGroup,
+          item.sourceName || sourceKey, item.id ?? null, item.title, item.url ?? null, item.category ?? '待分类',
+          item.marketScope ?? '待标注', item.score ?? null, item.publishedAt ?? null, JSON.stringify(item),
+          item.researchEligible === false ? 0 : 1, now);
+      }
+      this.db.exec('RELEASE add_hotspots');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK TO add_hotspots; RELEASE add_hotspots');
+      throw error;
+    }
+  }
   addManual(batchId,{title,url,category,notes,materialUrls=[],researchEligible=true}) { const safeTitle=String(title||'').trim();if(!safeTitle)throw new Error('标题不能为空');const key=`manual:${Date.now()}:${Math.random().toString(36).slice(2,6)}`;const item={sourceKey:key,sourceType:'manual',sourceName:'手动添加',id:key,title:safeTitle,url:url?.trim()||null,category:category||'待分类',marketScope:'手动补入',publishedAt:new Date().toISOString(),notes:notes?.trim()||'',researchEligible,materialUrls:[...new Set([url,...materialUrls].map((value)=>String(value||'').trim()).filter(Boolean))]};this.add(batchId,'manual',[item]);const hotspot=this.db.prepare('SELECT * FROM hotspots WHERE batch_id=? AND source=?').get(batchId,key)??null;if(hotspot){const insert=this.db.prepare('INSERT OR IGNORE INTO hotspot_materials (hotspot_id,url,position,created_at) VALUES (?,?,?,?)');item.materialUrls.forEach((materialUrl,index)=>insert.run(hotspot.id,materialUrl,index,new Date().toISOString()));}return hotspot; }
   listMaterials(hotspotId) { return this.db.prepare('SELECT * FROM hotspot_materials WHERE hotspot_id=? ORDER BY position,id').all(Number(hotspotId)); }
   saveMaterialResult(materialId,input) { const allowed=['status','final_url','title','author','published_at','description','content','content_chars','fetched_at','error','fetch_method'];const entries=Object.entries(input||{}).filter(([key])=>allowed.includes(key));if(entries.length)this.db.prepare(`UPDATE hotspot_materials SET ${entries.map(([key])=>`${key}=?`).join(',')} WHERE id=?`).run(...entries.map(([,value])=>value??''),Number(materialId));return this.db.prepare('SELECT * FROM hotspot_materials WHERE id=?').get(Number(materialId))??null; }

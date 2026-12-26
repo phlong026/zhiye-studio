@@ -7,9 +7,9 @@ import { isFreshForBatch } from '../server/features/research/domain/hotspot-clus
 import { handleBatchRoutes } from '../server/platform/http/routes/batch-routes.mjs';
 import { WORKBENCH_SCHEMA_VERSION } from '../server/platform/persistence/migrations.mjs';
 
-function setup(t) {
+function setup(t, options) {
   const store = new Store(':memory:');
-  const radar = new Radar(store, async () => []);
+  const radar = new Radar(store, async () => [], undefined, options);
   t.after(() => store.close());
   return { store, radar };
 }
@@ -21,6 +21,27 @@ function saveRadarItem(radar, index) {
     summary: `第 ${index} 条雷达摘要`,
     publishedAt: '2026-12-19T12:00:00.000Z',
   }]);
+}
+
+const duringImport = { clock: () => Date.parse('2026-12-21T12:00:00Z') };
+function setupAppend(t) {
+  const { store, radar } = setup(t, duringImport);
+  saveRadarItem(radar, 1);
+  const batch = store.createBatch({ date: '2026-12-21', curationMode: 'radar', note: '原思路', userCreativeIntent: '原思路' });
+  return { store, radar, batch };
+}
+
+async function postSelection({ store, radar, batch }, note = '补充思路', itemIds = [1]) {
+  const events = radar.list('events').items;
+  const eventIds = events.filter(event => event.items.some(item => itemIds.includes(item.id))).map(event => event.id);
+  let result;
+  await handleBatchRoutes({
+    request: { method: 'POST' }, store, radar,
+    pathname: batch ? `/api/batches/${batch.id}/radar-selection` : '/api/batches/curated',
+    body: async () => ({ date: '2026-12-21', note, radarLink: { eventIds } }),
+    json: (_, status, data) => { result = { status, data }; },
+  });
+  return result;
 }
 
 test('数据库支持创作批次模式且不改变普通批次默认值', (t) => {
@@ -211,4 +232,133 @@ test('雷达创作拒绝已移除的手动分流参数', async (t) => {
     json: (_, code) => { status = code; } });
   assert.equal(status, 400);
   assert.equal(store.listBatches().length, 0);
+});
+
+for (const fields of [{ lifecycle_status: 'archived' }, { lifecycle_status: 'completed' }, { status: 'completed' }]) {
+  test(`已关闭的创作记录在准备选题前拒绝追加 ${JSON.stringify(fields)}`, async (t) => {
+    const context = setupAppend(t);
+    context.store.updateBatch(context.batch.id, fields);
+    const prepare = t.mock.method(context.radar, 'prepareCuratedTopics');
+    assert.equal((await postSelection(context)).status, 409);
+    assert.equal(prepare.mock.callCount(), 0);
+    assert.equal(context.store.getBatch(context.batch.id).hotspots.length, 0);
+  });
+}
+
+for (const track of ['article', 'social_cards', 'micro_post']) {
+  test(`选题准备期间新锁定的 ${track} 候选阻止追加`, async (t) => {
+    const context = setupAppend(t);
+    const { store, radar, batch } = context;
+    radar.prepareCuratedTopics = async (handoff) => {
+      assert.equal(store.db.isTransaction, false, '选题准备期间不应持有写事务');
+      const candidate = store.createCompositeCandidate(batch.id, [], { tracks: [track], poolRole: '雷达事件' });
+      store.updateCandidateTrack(candidate.id, track, { status: 'locked' });
+      return { selection: radar.curatedSelection(handoff) };
+    };
+    assert.equal((await postSelection(context)).status, 409);
+    assert.equal(store.getBatch(batch.id).note, '原思路');
+    assert.equal(store.getBatch(batch.id).hotspots.length, 0);
+    assert.equal(store.listCandidates(batch.id, track)[0].track_status, 'locked');
+  });
+}
+
+test('草稿可追加预置雷达候选，任一轨道变为其他角色即拒绝', async (t) => {
+  const context = setupAppend(t);
+  const { store, batch } = context;
+  const candidate = store.createCompositeCandidate(batch.id, [], { tracks: ['article', 'social_cards'], poolRole: '雷达事件' });
+  store.updateCandidateTrack(candidate.id, 'social_cards', { pool_role: '工具图文' });
+  assert.equal((await postSelection(context)).status, 200);
+  store.updateCandidateTrack(candidate.id, 'social_cards', { pool_role: '人工补选' });
+  assert.equal((await postSelection(context, '不应写入')).status, 409);
+  assert.equal(store.getBatch(batch.id).note, '原思路\n补充思路');
+});
+
+test('仅有图文候选的记录也要在准备选题前核对角色及草稿阶段', async (t) => {
+  const context = setupAppend(t);
+  const { store, radar, batch } = context;
+  const candidate = store.createCompositeCandidate(batch.id, [], { tracks: ['social_cards'], poolRole: '人工补选' });
+  const prepare = t.mock.method(radar, 'prepareCuratedTopics');
+  assert.equal((await postSelection(context)).status, 409);
+  store.updateCandidateTrack(candidate.id, 'social_cards', { pool_role: '事件图文' });
+  store.updateBatch(batch.id, { stage: 'research' });
+  assert.equal((await postSelection(context)).status, 409);
+  assert.equal(prepare.mock.callCount(), 0);
+  store.updateBatch(batch.id, { stage: 'synthesis' });
+  assert.equal((await postSelection(context)).status, 200);
+});
+
+test('等待选题期间记录归档或删除后不会继续导入', async (t) => {
+  const context = setupAppend(t);
+  const { store, radar, batch } = context;
+  radar.prepareCuratedTopics = async (handoff) => {
+    store.updateBatch(batch.id, { lifecycle_status: 'archived' });
+    return { selection: radar.curatedSelection(handoff) };
+  };
+  assert.equal((await postSelection(context)).status, 409);
+  assert.equal(store.getBatch(batch.id).hotspots.length, 0);
+  store.updateBatch(batch.id, { lifecycle_status: 'active' });
+  radar.prepareCuratedTopics = async (handoff) => {
+    store.repositories.batches.delete(batch.id);
+    return { selection: radar.curatedSelection(handoff) };
+  };
+  assert.equal((await postSelection(context)).status, 404);
+  assert.equal(store.getBatch(batch.id), null);
+});
+
+test('并发追加相同素材只新增一次，保留两次补充思路与不同事件说明', async (t) => {
+  const context = setupAppend(t);
+  const { store, radar, batch } = context;
+  saveRadarItem(radar, 2);
+  const results = await Promise.all([postSelection(context, '思路甲', [1, 2]), postSelection(context, '思路乙', [1])]);
+  assert.deepEqual(results.map(result => result.status), [200, 200]);
+  assert.equal(results.reduce((sum, result) => sum + result.data.radar_selection.added, 0), 2);
+  assert.equal(results.reduce((sum, result) => sum + result.data.radar_selection.skipped, 0), 1);
+  const current = store.getBatch(batch.id);
+  assert.equal(current.hotspots.length, 2);
+  assert.deepEqual(current.user_creative_intent.split('\n').sort(), ['原思路', '思路甲', '思路乙'].sort());
+  assert.equal(current.note, current.user_creative_intent);
+  assert.equal((current.selection_context.match(/雷达事件：/g) || []).length, 2);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM radar_event_links WHERE batch_id=?').get(batch.id).n, 2);
+});
+
+test('标题互为前缀的事件保留各自的导入说明，重试不重复追加', async (t) => {
+  const context = setupAppend(t);
+  saveRadarItem(context.radar, 10);
+  assert.equal((await postSelection(context, '成本', [2])).status, 200);
+  assert.equal((await postSelection(context, '权限', [1])).status, 200);
+  const retry = await postSelection(context, '权限', [1]);
+  assert.equal(retry.status, 200);
+  assert.deepEqual(retry.data.selection_context.split('\n'), ['雷达事件：某公司发布桌面助手 10', '雷达事件：某公司发布桌面助手 1']);
+});
+
+for (const append of [false, true]) {
+  test(`${append ? '追加' : '创建'}时第二条雷达关联写入失败，完整回滚本次变更`, async (t) => {
+    const context = append ? setupAppend(t) : setup(t, duringImport);
+    const { store, radar, batch } = context;
+    if (!append) saveRadarItem(radar, 1);
+    saveRadarItem(radar, 2);
+    const before = store.listBatches();
+    const sequences = () => store.db.prepare('SELECT * FROM batch_daily_sequences').all();
+    const previousSequences = sequences();
+    store.db.exec(`CREATE TRIGGER fail_second_link BEFORE INSERT ON radar_event_links
+      WHEN (SELECT count(*) FROM radar_event_links WHERE batch_id=NEW.batch_id) = 1
+      BEGIN SELECT RAISE(ABORT, '第二条雷达关联失败'); END`);
+    const result = await postSelection(context, '补充思路', [1, 2]);
+    assert.equal(result.status, 400);
+    assert.match(result.data.error, /第二条雷达关联失败/);
+    assert.equal(store.db.isTransaction, false);
+    assert.deepEqual(store.listBatches(), before);
+    if (append) assert.deepEqual(store.getBatch(batch.id), batch);
+    assert.deepEqual(sequences(), previousSequences);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM radar_event_links').get().n, 0);
+    assert.equal(store.db.prepare('SELECT count(*) n FROM hotspots').get().n, 0);
+  });
+}
+
+test('数据库忽略了缺失的关联时不得将未关联的素材当作导入成功', async (t) => {
+  const context = setupAppend(t);
+  const { store, batch } = context;
+  store.db.exec('CREATE TRIGGER ignore_link BEFORE INSERT ON radar_event_links BEGIN SELECT RAISE(IGNORE); END');
+  assert.equal((await postSelection(context)).status, 400);
+  assert.deepEqual(store.getBatch(batch.id), batch);
 });
