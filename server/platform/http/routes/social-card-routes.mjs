@@ -165,17 +165,17 @@ export async function handleSocialCardRoutes(context) {
     if (!pageCount || pageCount < policy.minPageCount || pageCount > policy.maxPageCount) return json(response,422,{error:`页面数量不符合故事板范围，应为 ${policy.minPageCount}–${policy.maxPageCount} 页，实际 ${pageCount} 页`});
     const batch = store.getBatch(candidate.batch_id);
     const workspace = socialCardFiles(batch,candidate);
-    const tempHtmlPath = path.join(workspace.dir, '.external-ai-beautified.pending.html');
     fs.mkdirSync(workspace.dir,{recursive:true});
     const pendingOutputDir = fs.mkdtempSync(path.join(workspace.dir,'.external-review-'));
+    const tempHtmlPath = path.join(pendingOutputDir, 'pending.html');
     const imagePaths = [];
     const capturePage = (page,png) => {
       const target = path.join(pendingOutputDir,'page-'+String(page).padStart(2,'0')+'.png');
       fs.writeFileSync(target,png);
       imagePaths.push(target);
     };
-    writeUtf8(tempHtmlPath,html);
     try {
+      writeUtf8(tempHtmlPath,html);
       const visualAudit = await auditSocialCardHtmlFit({htmlPath:tempHtmlPath,capturePage,width:375,height:667,designScheme:input.designScheme,storyboardPages:cardPlan,expectedParadigmId:paradigmSelection.id,requireDesignScheme:true});
       const blocked = visualAudit.blockingIssues.length > 0;
       const rejectAudit = () => json(response,422,{error:'图文浏览器布局审计未通过',issues:visualAudit.issues,blockingIssues:visualAudit.blockingIssues,advisories:visualAudit.advisories,modelReview:visualAudit.modelReview});
@@ -183,16 +183,13 @@ export async function handleSocialCardRoutes(context) {
           visualAudit.pages.length !== pageCount || visualAudit.blockingIssues.some(issue=>!issue.page || issue.code==='PAGE_STYLE_DEGRADED'))) return rejectAudit();
       const outputDir = path.join(workspace.dir,SOCIAL_CARD_BEAUTIFY_OUTPUT);
       const screenshotCheck = validateAiVisualScreenshotSet(imagePaths,pageCount);
-      if (!screenshotCheck.valid) { fs.rmSync(pendingOutputDir,{recursive:true,force:true}); return json(response,422,{error:'图文截图校验未通过',issues:screenshotCheck.issues}); }
+      if (!screenshotCheck.valid) return json(response,422,{error:'图文截图校验未通过',issues:screenshotCheck.issues});
       await reviewSocialDelivery({
         gateway:bindPipelineHarnessGateway(models,{store,entryPoint:'social-card-external-review'}),
         store,batchId:candidate.batch_id,candidateId:candidate.id,stories:cardPlan,
         designScheme:input.designScheme,visible:visualAudit.pages.map(page=>page.visibleText),imagePaths,audit:visualAudit,
       });
-      if (blocked) {
-        fs.rmSync(pendingOutputDir,{recursive:true,force:true});
-        return rejectAudit();
-      }
+      if (blocked) return rejectAudit();
       const htmlPath = path.join(workspace.dir,SOCIAL_CARD_BEAUTIFY_HTML);
       fs.renameSync(tempHtmlPath,htmlPath);
       fs.rmSync(outputDir,{recursive:true,force:true});
@@ -216,7 +213,7 @@ export async function handleSocialCardRoutes(context) {
       return json(response,200,{candidateId:candidate.id,status:'passed',pageCount,images:imagePaths.length,html:SOCIAL_CARD_BEAUTIFY_HTML,visualAudit});
     } catch (error) {
       return json(response,422,{error:`图文审计或截图失败：${String(error.stderr||error.message).trim().slice(0,1000)}`});
-    } finally { fs.rmSync(tempHtmlPath,{force:true}); fs.rmSync(pendingOutputDir,{recursive:true,force:true}); }
+    } finally { fs.rmSync(pendingOutputDir,{recursive:true,force:true}); }
   }
   const socialCardFileMatch=pathname.match(/^\/api\/candidates\/(\d+)\/social-cards\/files\/(.+)$/);
   if(socialCardFileMatch&&request.method==='GET'){
