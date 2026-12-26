@@ -1,7 +1,6 @@
 import fs from 'node:fs';
+import { crc32 } from 'node:zlib';
 
-const table=Array.from({length:256},(_,n)=>{let c=n;for(let k=0;k<8;k+=1)c=(c&1)?0xedb88320^(c>>>1):c>>>1;return c>>>0;});
-function crc32(buffer){let crc=0xffffffff;for(const byte of buffer)crc=table[(crc^byte)&0xff]^(crc>>>8);return (crc^0xffffffff)>>>0;}
 function dosDateTime(date){const d=new Date(date);return {time:(d.getHours()<<11)|(d.getMinutes()<<5)|(d.getSeconds()>>1),date:((Math.max(1980,d.getFullYear())-1980)<<9)|((d.getMonth()+1)<<5)|d.getDate()};}
 
 export function createZip(files){

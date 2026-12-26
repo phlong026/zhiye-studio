@@ -34,3 +34,26 @@ test('工作台备份包拒绝校验值不一致的内容', () => {
     assert.throws(()=>validateWorkbenchBackup(zip),/校验失败/);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
+
+test('本地文件与内存导出保留原字节，目录与文件头均写入标准 CRC-32',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'zip-crc-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const data=Buffer.from('123456789');
+  const filename=path.join(dir,'原件.bin');
+  fs.writeFileSync(filename,data);
+  const zip=createZip([{name:'原件.bin',path:filename},{name:'副本.bin',data}]);
+  let central=zip.readUInt32LE(zip.length-6);
+  for(const name of ['原件.bin','副本.bin']){
+    assert.equal(zip.readUInt32LE(central),0x02014b50);
+    assert.equal(zip.readUInt32LE(central+16),0xcbf43926);
+    const header=zip.readUInt32LE(central+42);
+    assert.equal(zip.readUInt32LE(header),0x04034b50);
+    assert.equal(zip.readUInt32LE(header+14),0xcbf43926);
+    assert.equal(zip.readUInt16LE(header+8),0);
+    const start=header+30+zip.readUInt16LE(header+26);
+    assert.equal(zip.subarray(header+30,start).toString(),name);
+    assert.deepEqual(zip.subarray(start,start+zip.readUInt32LE(header+22)),data);
+    central+=46+zip.readUInt16LE(central+28);
+  }
+  assert.equal(central,zip.length-22);
+});
